@@ -1,7 +1,7 @@
 #!/bin/zsh -f
 # ============================================================================
 # Script: culprit.sh
-# Version: 1.0.5
+# Version: 1.0.6
 # Author: Gilles Bonpain
 # Powered by Claude AI
 # Description: Attribute what macOS apps and tools run, delete and read
@@ -10,10 +10,12 @@
 # reads through system calls, to that app, as replayable command lines (an unlink
 # becomes the `rm -rf` that reproduces it). It streams Apple's `eslogger` and
 # resolves the actor from the code-signing Team ID, bundle path and process
-# ancestry; a privileged helper is attributed to its app. Observation only:
-# nothing on the host is run, blocked or modified. It writes its log file and
-# sends a copy of every emitted line to the unified log through `logger`
-# (no flag suppresses it).
+# ancestry; a privileged helper is attributed to its app. Observation only: it
+# never runs, blocks or modifies what it watches.
+# Writes: its log (rotated to .1), <log>.pid, <log>.report with --report, a private
+# /tmp/culprit.<pid>.* folder, and a copy of each line to the unified log (`logger`,
+# no flag suppresses it). Runs: `sudo -n -u <console user> getconf` under --mdm.
+# Signals: kill -TERM to its own eslogger and parser, orphaned ones included.
 #
 # Usage:
 #   sudo ./culprit.sh [app] [OPTIONS]
@@ -21,9 +23,9 @@
 #   (default: every third-party app and tool).
 #   `./culprit.sh --help` is the full reference. Long options:
 #     --log --verbose --only-cmds --debug --apps --all --events --no-reads
-#     --no-files --opens --mdm --report --report-file --no-fold --stable
-#     --marks-only --no-queries --ndjson --cmd --destructive-only --exclude
-#     --detach --duration --help
+#     --no-files --opens --writes --mdm --report --report-file --pkg-draft
+#     --no-fold --stable --marks-only --no-queries --ndjson --cmd
+#     --destructive-only --exclude --detach --duration --help
 #
 # Jamf Pro mode (auto-detected): $1-$3 are reserved by Jamf, $4-$11 are used;
 # every other option is CLI-only. A blank parameter takes its default. Booleans:
@@ -49,11 +51,22 @@
 #   $11 Log path (blank = /var/log/culprit-v<version>.log; named: no fallback)
 #
 # Requirements: root + Full Disk Access on the terminal, macOS 15+, python3.
+#
+# Layout (grep -n '^# ----'): CONFIGURATION, ARGUMENTS, OPTION CHECKS,
+# ENVIRONMENT, PRIVATE TMPDIR, LOG PATH, RESOLVE TARGETS, BUNDLE IDENTIFIERS,
+# EVENT SUBSCRIPTION, UTILITIES & LOGGING, THE PYTHON PARSER, THE WATCHER, MAIN
+# (root, eslogger, python3 checks). The parser is the <<'PY' heredoc; its
+# sections: grep -n '^# ===='.
 # ============================================================================
 
 set -e
 set -u
 set -o pipefail
+
+# zsh runs a trap inside the interrupted write: a builtin printf holds stdout's stdio lock there, and a child the
+# trap forks (`$(…)`, a redirection) inherits it locked and hangs for good, the shell waiting on it. print -u1 writes
+# through a FILE of its own.
+printf() { if [[ "${1:-}" == -v ]]; then builtin printf "$@"; else builtin print -u1 -f "$1" -- "${@:2}"; fi; }
 
 # One locale everywhere; exported so the --detach re-exec and the parser inherit it.
 export LC_ALL=en_US.UTF-8
@@ -95,15 +108,23 @@ typeset -ga DEFAULT_EXCLUDES=(
   "zoom.updater"                    # Zoom auto-updater (the Zoom app itself stays)
 )
 
-# Inert before printing: control characters as \xNN (the parser's raw_out rule),
-# so a newline or ESC cannot forge a `# culprit: …` line.
+# Inert before printing, as the parser's _inert: control characters as \xNN, so a newline or ESC cannot
+# forge a `# culprit: …` line; above U+00FF, bidi, zero-width, format and line-separator characters as
+# their UTF-8 bytes in \xNN (U+202E would show as `\x202e`, read as \x20 then "2e").
 _inert() {
-  local s="$1" o="" c i
-  # A non-UTF-8 byte too: raw, 0x9b is the terminal's CSI.
-  if [[ "$s" != *[[:cntrl:][:INVALID:]]* ]]; then print -rn -- "$s"; return 0; fi
+  local s="$1" o="" c i u
+  # Printable ASCII passes as is. A non-UTF-8 byte is escaped too: raw, 0x9b is the terminal's CSI.
+  if [[ "$s" != *[^\ -~]* ]]; then print -rn -- "$s"; return 0; fi
   for (( i = 1; i <= ${#s}; i++ )); do
     c="${s[i]}"
-    if [[ "$c" == [[:cntrl:][:INVALID:]] ]]; then o+="$(printf '\\x%02x' "'$c")"; else o+="$c"; fi
+    if [[ "$c" == [[:INVALID:]] ]]; then printf -v u '\\x%02x' "'$c"; o+="$u"; continue; fi
+    printf -v u '%d' "'$c"
+    if (( u == 0xad || u == 0x61c || u == 0x180e || (u >= 0x200b && u <= 0x200f) || (u >= 0x2028 && u <= 0x202e)
+          || (u >= 0x2060 && u <= 0x2064) || (u >= 0x2066 && u <= 0x2069) || u == 0xfeff )) \
+       || { [[ "$c" == [[:cntrl:]] ]] && (( u > 0xff )); }; then
+      () { local LC_ALL=C b k; for (( k = 1; k <= ${#1}; k++ )); do printf -v b '\\x%02x' "'${1[k]}"; o+="$b"; done } "$c"
+    elif [[ "$c" == [[:cntrl:]] ]]; then printf -v u '\\x%02x' "$u"; o+="$u"
+    else o+="$c"; fi
   done
   print -rn -- "$o"
 }
@@ -121,6 +142,10 @@ _inert_word() {
   done
   print -rn -- "$o"
 }
+
+# ---------------------------------------
+# ARGUMENTS: CLI, THEN JAMF $4-$11
+# ---------------------------------------
 
 show_help() {
   /bin/cat << 'EOF'
@@ -148,19 +173,25 @@ $10 takes key=value pairs: apps=, events=, cmd=, exclude=.
                         the noise filter drops and what no actor claims.
   --apps <list>         Several targets, comma-separated, each like [app].
   --all                 Every third-party app and tool (default).
-  --events <list>       Optional event families: files, reads, opens, tcc, btm.
-                        Default: all but opens. A list replaces it, +x/-x
+  --events <list>       Optional event families: files, reads, opens, writes, tcc, btm.
+                        Default: all but opens and writes. A list replaces it, +x/-x
                         adjusts it (--events +opens,-tcc). tcc: macOS 15.4+.
   --no-reads            No directory scans (an event cut; --no-queries instead
                         trims read-only commands from the output).
   --no-files            Commands only, no file events.
   --opens               Also report files read, as `cat <path>`. High volume.
+  --writes              Also report files the app wrote, as information: no
+                        command can replay their content. Off by default.
   --mdm                 Fleet-ready output: /Users/$loggedInUser/…, and
                         $userDir/$userCache/$userTemp for the user's
                         /var/folders (root's stays literal).
   --report              Capture silently; on stop, print the marked sections
                         and a paste-ready script. Survives a reboot.
   --report-file <path>  (CLI only) Write the report there instead of stdout.
+  --pkg-draft <file>    (CLI only, experimental) The target is an installer: on
+                        stop, also write a zsh script that builds a .pkg from
+                        what it installed, to review and run on that Mac.
+                        Implies --writes.
   --no-fold             One `rm` per deleted file instead of `rm -rf <dir>/*`.
   --stable              Sorted, de-duplicated report, to diff two captures.
   --marks-only          Only the lines carrying a ⚠ mark, in the report.
@@ -168,13 +199,13 @@ $10 takes key=value pairs: apps=, events=, cmd=, exclude=.
   --ndjson              (CLI only) One JSON object per line, for a SIEM
                         (ts/cmd/via/marks/kind/app/pid/pidver).
   --cmd <list>          Only these commands (ls,rm,defaults), unfiltered.
-  --destructive-only    Destructive and persistence acts only, any actor.
+  --destructive-only    Destructive and persistence acts only, of the target(s).
   --exclude <list>      Substrings or Team IDs to drop in --all mode.
   --detach              Run in the background, past the terminal closing (an app
                         quitting it).
   --duration <secs>     Stop after that long, report, exit 0. Needed unattended.
   -h, --help            This help.
-  --report-file, --stable and --marks-only need --report.
+  --report-file, --pkg-draft, --stable and --marks-only need --report.
 
 Requirements: root, Full Disk Access on the invoking terminal, macOS 15+ (13-14
 start with a warning: untested), python3.
@@ -190,12 +221,14 @@ Examples:
   sudo ./culprit.sh brew                  # a CLI tool by name — brew, not bash
   sudo ./culprit.sh /Library/PrivilegedHelperTools/com.vendor.helper  # by path
   sudo ./culprit.sh --apps /Applications/Zoom.app,brew   # a specific set
-  sudo ./culprit.sh --destructive-only    # dangerous commands, any actor
+  sudo ./culprit.sh --destructive-only    # dangerous acts, every third-party app and tool
   sudo ./culprit.sh --detach brew         # outlives the terminal closing
   sudo ./culprit.sh --debug brew          # confirm the eslogger schema
 EOF
   exit 0
 }
+
+_need_arg() { if [[ -z "$3" ]]; then echo "Error: $1 requires $2" >&2; exit 1; fi; }
 
 parse_cli_args() {
   [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && show_help
@@ -212,6 +245,7 @@ parse_cli_args() {
   FILES_RAW="true"
   READS_RAW="true"
   OPENS_RAW="false"
+  WRITES_RAW="false"
   TCC_RAW="true"
   BTM_RAW="true"
   MDM_RAW="false"
@@ -221,6 +255,7 @@ parse_cli_args() {
   MARKS_RAW="false"
   NDJSON_RAW="false"
   REPORT_FILE_PARAM=""
+  PKG_DRAFT_PARAM=""
   NOQUERIES_RAW="false"
   DESTR_RAW="false"
   EXCLUDE_EXTRA=""
@@ -239,31 +274,33 @@ parse_cli_args() {
 
   while [[ $# -gt 0 ]]; do
     case "${1}" in
-      -l|--log)     [[ -z "${2:-}" ]] && { echo "Error: --log requires a path" >&2; exit 1; }; LOG_FILE_PARAM="${2}"; shift 2 ;;
+      -l|--log)     _need_arg --log "a path" "${2:-}"; LOG_FILE_PARAM="${2}"; shift 2 ;;
       -v|--verbose) ONLY_CMDS_RAW="false"; shift ;;
       -q|--only-cmds) ONLY_CMDS_RAW="true"; shift ;;
       --debug)      DEBUG_RAW="true"; shift ;;
-      --apps)       [[ -z "${2:-}" ]] && { echo "Error: --apps requires a list" >&2; exit 1; }; APPS_OVERRIDE="${2}"; shift 2 ;;
+      --apps)       _need_arg --apps "a list" "${2:-}"; APPS_OVERRIDE="${2}"; shift 2 ;;
       --all)        ALL_RAW="true"; _ALL_FLAG="true"; shift ;;
-      --events)     [[ -z "${2:-}" ]] && { echo "Error: --events requires a list" >&2; exit 1; }; _events_apply_list "${2}" "--events"; shift 2 ;;
+      --events)     _need_arg --events "a list" "${2:-}"; _events_apply_list "${2}" "--events"; shift 2 ;;
       # Aliases go through the same function so every spelling lands on identical RAW values.
       # (--no-files drops opens in the cascade below.)
       --no-files)   _events_apply_list "-files" "--no-files"; shift ;;
       --no-reads)   _events_apply_list "-reads" "--no-reads"; shift ;;
       --opens)      _events_apply_list "+opens" "--opens"; shift ;;
+      --writes)     _events_apply_list "+writes" "--writes"; shift ;;
       --mdm)        MDM_RAW="true"; shift ;;
       --report)     REPORT_RAW="true"; shift ;;
       --no-fold)    NOFOLD_RAW="true"; shift ;;
       --stable)     STABLE_RAW="true"; shift ;;
       --marks-only) MARKS_RAW="true"; shift ;;
       --ndjson)     NDJSON_RAW="true"; shift ;;
-      --report-file) [[ -z "${2:-}" ]] && { echo "Error: --report-file requires a path" >&2; exit 1; }; REPORT_FILE_PARAM="${2}"; shift 2 ;;
+      --report-file) _need_arg --report-file "a path" "${2:-}"; REPORT_FILE_PARAM="${2}"; shift 2 ;;
+      --pkg-draft)  _need_arg --pkg-draft "a path" "${2:-}"; PKG_DRAFT_PARAM="${2}"; shift 2 ;;
       --no-queries) NOQUERIES_RAW="true"; shift ;;
-      --cmd)        [[ -z "${2:-}" ]] && { echo "Error: --cmd requires a list" >&2; exit 1; }; CMD_FILTER="${2}"; shift 2 ;;
+      --cmd)        _need_arg --cmd "a list" "${2:-}"; CMD_FILTER="${2}"; shift 2 ;;
       --destructive-only) DESTR_RAW="true"; shift ;;
-      --exclude)    [[ -z "${2:-}" ]] && { echo "Error: --exclude requires a list" >&2; exit 1; }; EXCLUDE_EXTRA="${2}"; shift 2 ;;
+      --exclude)    _need_arg --exclude "a list" "${2:-}"; EXCLUDE_EXTRA="${2}"; shift 2 ;;
       --detach)     DETACH_RAW="true"; shift ;;
-      --duration)   [[ -z "${2:-}" ]] && { echo "Error: --duration requires whole seconds" >&2; exit 1; }; DURATION_RAW="${2}"; shift 2 ;;
+      --duration)   _need_arg --duration "whole seconds" "${2:-}"; DURATION_RAW="${2}"; shift 2 ;;
       -h|--help)    show_help ;;
       *)
         # A bare word after a flag is still the [app] positional (`--debug brew`).
@@ -314,43 +351,46 @@ _events_apply_list() {
   for _t in "${_toks[@]}"; do
     case "$_t" in
       +*|-*) _mode="delta"; _sgn="${_sgn:-$_t}" ;;
-      files|reads|opens|tcc|btm) _abs="${_abs:-$_t}" ;;
+      files|reads|opens|writes|tcc|btm) _abs="${_abs:-$_t}" ;;
     esac
   done
   if [ -n "$_abs" ] && [ -n "$_sgn" ]; then
     printf '# culprit: %s: do not mix absolute terms (%s) with +/- terms (%s)\n' "$_who" "$(_inert "$_abs")" "$(_inert "$_sgn")" >&2; exit 1
   fi
   if [ "$_mode" = "absolute" ]; then
-    FILES_RAW="false"; READS_RAW="false"; OPENS_RAW="false"; TCC_RAW="false"; BTM_RAW="false"
+    FILES_RAW="false"; READS_RAW="false"; OPENS_RAW="false"; WRITES_RAW="false"; TCC_RAW="false"; BTM_RAW="false"
     for _t in "${_toks[@]}"; do
       case "$_t" in
         files) FILES_RAW="true" ;;
         reads) READS_RAW="true"; _EVENTS_WANT_READS="true" ;;
         opens) OPENS_RAW="true"; _EVENTS_WANT_OPENS="true" ;;
+        writes) WRITES_RAW="true" ;;
         tcc)   TCC_RAW="true" ;;
         btm)   BTM_RAW="true" ;;
-        *) printf '# culprit: %s: unknown term "%s" — known: files, reads, opens, tcc, btm (or +files, -files, +reads, -reads, +opens, -opens, +tcc, -tcc, +btm, -btm)\n' "$_who" "$(_inert "$_t")" >&2; exit 1 ;;
+        *) printf '# culprit: %s: unknown term "%s" — known: files, reads, opens, writes, tcc, btm (or +files, -files, +reads, -reads, +opens, -opens, +writes, -writes, +tcc, -tcc, +btm, -btm)\n' "$_who" "$(_inert "$_t")" >&2; exit 1 ;;
       esac
     done
-    # reads/opens ride on the file subscription, so a bare list naming either implies files;
+    # reads/opens/writes ride on the file subscription, so a bare list naming one implies files;
     # delta lists are untouched.
-    if { [ "$READS_RAW" = "true" ] || [ "$OPENS_RAW" = "true" ]; } && [ "$FILES_RAW" != "true" ]; then
+    if { [ "$READS_RAW" = "true" ] || [ "$OPENS_RAW" = "true" ] || [ "$WRITES_RAW" = "true" ]; } && [ "$FILES_RAW" != "true" ]; then
       FILES_RAW="true"
     fi
   else
     for _t in "${_toks[@]}"; do
       case "$_t" in
         +files) FILES_RAW="true" ;;
-        -files) FILES_RAW="false" ;;
+        -files) FILES_RAW="false"; _EVENTS_NO_FILES="true" ;;
         +reads) READS_RAW="true"; _EVENTS_WANT_READS="true" ;;
         -reads) READS_RAW="false" ;;
         +opens) OPENS_RAW="true"; _EVENTS_WANT_OPENS="true" ;;
         -opens) OPENS_RAW="false" ;;
+        +writes) WRITES_RAW="true" ;;
+        -writes) WRITES_RAW="false"; _EVENTS_NO_WRITES="true" ;;
         +tcc)   TCC_RAW="true" ;;
         -tcc)   TCC_RAW="false" ;;
         +btm)   BTM_RAW="true" ;;
         -btm)   BTM_RAW="false" ;;
-        *) printf '# culprit: %s: unknown term "%s" — known: files, reads, opens, tcc, btm (or +files, -files, +reads, -reads, +opens, -opens, +tcc, -tcc, +btm, -btm)\n' "$_who" "$(_inert "$_t")" >&2; exit 1 ;;
+        *) printf '# culprit: %s: unknown term "%s" — known: files, reads, opens, writes, tcc, btm (or +files, -files, +reads, -reads, +opens, -opens, +writes, -writes, +tcc, -tcc, +btm, -btm)\n' "$_who" "$(_inert "$_t")" >&2; exit 1 ;;
       esac
     done
   fi
@@ -358,6 +398,9 @@ _events_apply_list() {
 # Set when a term explicitly asks for reads/opens; the --destructive-only warning reads it.
 _EVENTS_WANT_READS=""
 _EVENTS_WANT_OPENS=""
+# Set by an explicit -files / -writes: --pkg-draft refuses them rather than overriding them.
+_EVENTS_NO_FILES=""
+_EVENTS_NO_WRITES=""
 
 # Jamf detection: $1=mount_point $2=computer_name $3=username, params at $4+. Collides with a CLI call
 # (`culprit.sh /Applications/X.app --opens`): Jamf passes no flags there and its mount point is a
@@ -395,7 +438,7 @@ if [ "$JAMF_MODE" = "true" ]; then
   esac
   LOG_FILE_PARAM="${11:-}"
   ONLY_CMDS_RAW="true"; DEBUG_RAW="false"; APPS_OVERRIDE=""; CMD_FILTER=""
-  FILES_RAW="true"; READS_RAW="true"; OPENS_RAW="false"; TCC_RAW="true"; BTM_RAW="true"
+  FILES_RAW="true"; READS_RAW="true"; OPENS_RAW="false"; WRITES_RAW="false"; TCC_RAW="true"; BTM_RAW="true"
   # $10: the exclude list, unless it contains "=": then key=value pairs separated by ";"
   # (values may hold commas). An unknown, malformed or repeated key refuses the policy.
   # Read after the defaults so `events=` deltas adjust the real ones.
@@ -471,6 +514,10 @@ else
   parse_cli_args "$@"
 fi
 
+# ---------------------------------------
+# OPTION CHECKS
+# ---------------------------------------
+
 to_bool() {
   # zsh's own ${(L)}, not `tr`: with `tr` unresolvable every option turned off.
   case "${(L)1:-}" in
@@ -491,24 +538,31 @@ fi
 ALL_MODE=$(to_bool "${ALL_RAW:-false}")
 DESTRUCTIVE_ONLY=$(to_bool "${DESTR_RAW:-false}")
 if [ "$ONLY_CMDS" = "true" ]; then SHOW_NOISE="false"; else SHOW_NOISE="true"; fi
+# --pkg-draft is built from the files written, as --writes rides on the file events.
+if [ -n "${PKG_DRAFT_PARAM:-}" ] && [ -z "$_EVENTS_NO_FILES" ] && [ -z "$_EVENTS_NO_WRITES" ]; then
+  FILES_RAW="true"; WRITES_RAW="true"
+fi
 WATCH_FILES=$(to_bool "${FILES_RAW:-false}")
 WATCH_READS=$(to_bool "${READS_RAW:-false}")
 WATCH_OPENS=$(to_bool "${OPENS_RAW:-false}")
+WATCH_WRITES=$(to_bool "${WRITES_RAW:-false}")
 WATCH_TCC=$(to_bool "${TCC_RAW:-true}")
 WATCH_BTM=$(to_bool "${BTM_RAW:-true}")
 # --destructive-only drops scans, reads and TCC events (none lasts); login items stay, they are persistence. The parser keeps its own guard.
 if [ "$DESTRUCTIVE_ONLY" = "true" ]; then WATCH_READS="false"; WATCH_OPENS="false"; WATCH_TCC="false"; fi
 # --no-files means no file events, whatever the flag order.
-if [ "$WATCH_FILES" != "true" ]; then WATCH_READS="false"; WATCH_OPENS="false"; fi
+if [ "$WATCH_FILES" != "true" ]; then WATCH_READS="false"; WATCH_OPENS="false"; WATCH_WRITES="false"; fi
+_export_flag() { if [ "$2" = "true" ]; then export "$1=1"; else export "$1=0"; fi; }
 # Options reach the parser by environment, so no argv position shifts.
 MDM=$(to_bool "${MDM_RAW:-false}")
-[ "$MDM" = "true" ] && export CULPRIT_MDM=1 || export CULPRIT_MDM=0
-[ "$WATCH_TCC" = "true" ] && export CULPRIT_TCC=1 || export CULPRIT_TCC=0
-[ "$WATCH_BTM" = "true" ] && export CULPRIT_BTM=1 || export CULPRIT_BTM=0
+_export_flag CULPRIT_MDM "$MDM"
+_export_flag CULPRIT_TCC "$WATCH_TCC"
+_export_flag CULPRIT_BTM "$WATCH_BTM"
+_export_flag CULPRIT_WRITES "$WATCH_WRITES"
 REPORT=$(to_bool "${REPORT_RAW:-false}")
-[ "$REPORT" = "true" ] && export CULPRIT_REPORT=1 || export CULPRIT_REPORT=0
+_export_flag CULPRIT_REPORT "$REPORT"
 NOFOLD=$(to_bool "${NOFOLD_RAW:-false}")
-[ "$NOFOLD" = "true" ] && export CULPRIT_NOFOLD=1 || export CULPRIT_NOFOLD=0
+_export_flag CULPRIT_NOFOLD "$NOFOLD"
 STABLE=$(to_bool "${STABLE_RAW:-false}")
 MARKS_ONLY=$(to_bool "${MARKS_RAW:-false}")
 # Refused without --report (they would silently do nothing); the message names the interface (under Jamf the switch is $5).
@@ -518,11 +572,11 @@ if [ "$REPORT" != "true" ]; then
   [ "$MARKS_ONLY" = "true" ] && { printf '# culprit: --marks-only shapes the report — %s\n' "$_needs" >&2; exit 1; }
   unset _needs
 fi
-[ "$STABLE" = "true" ] && export CULPRIT_STABLE=1 || export CULPRIT_STABLE=0
-[ "$MARKS_ONLY" = "true" ] && export CULPRIT_MARKS=1 || export CULPRIT_MARKS=0
+_export_flag CULPRIT_STABLE "$STABLE"
+_export_flag CULPRIT_MARKS "$MARKS_ONLY"
 # --ndjson with --report: the text report goes to a file on stop, never onto the stream.
 NDJSON=$(to_bool "${NDJSON_RAW:-false}")
-[ "$NDJSON" = "true" ] && export CULPRIT_NDJSON=1 || export CULPRIT_NDJSON=0
+_export_flag CULPRIT_NDJSON "$NDJSON"
 # --report-file: checked before the run, since a bad path would lose the report. `:a`, never `:A`:
 # resolving symlinks would follow the very link the parser refuses.
 REPORT_OUT=""
@@ -541,28 +595,58 @@ if [ -n "${REPORT_FILE_PARAM:-}" ]; then
     printf '# culprit: --report-file %s: its directory does not exist or is not writable\n' "$(_inert "$REPORT_OUT")" >&2; exit 1
   fi
 fi
+# --pkg-draft: refused wherever the draft could not describe one installer's end state. Path rules as --report-file.
+PKG_DRAFT_OUT=""
+if [ -n "${PKG_DRAFT_PARAM:-}" ]; then
+  _pkg_no() { printf '# culprit: --pkg-draft %s\n' "$1" >&2; exit 1; }
+  [ "$REPORT" = "true" ] || _pkg_no "shapes the report — add --report"
+  [ -z "$_EVENTS_NO_FILES" ] || _pkg_no "is built from file events — drop --no-files / -files"
+  [ -z "$_EVENTS_NO_WRITES" ] || _pkg_no "is built from the files written — drop -writes"
+  [ "$STABLE" != "true" ] || _pkg_no "needs the full report — drop --stable"
+  [ "$MARKS_ONLY" != "true" ] || _pkg_no "needs the full report — drop --marks-only"
+  [ "$DESTRUCTIVE_ONLY" != "true" ] || _pkg_no "needs every file written — drop --destructive-only"
+  [ "$ALL_MODE" != "true" ] || _pkg_no "needs the installer as the one target (sudo ./culprit.sh /path/to/Installer.app …)"
+  PKG_DRAFT_OUT="${PKG_DRAFT_PARAM:a}"
+  if [ -h "$PKG_DRAFT_OUT" ] || { [ -e "$PKG_DRAFT_OUT" ] && [ ! -f "$PKG_DRAFT_OUT" ]; }; then
+    _pkg_no "must be a plain file, not a link or a directory: $(_inert "$PKG_DRAFT_OUT")"
+  fi
+  [ ! -s "$PKG_DRAFT_OUT" ] || _pkg_no "$(_inert "$PKG_DRAFT_OUT") already holds something — remove it or pick a new path"
+  if [ ! -d "${PKG_DRAFT_OUT:h}" ] || [ ! -w "${PKG_DRAFT_OUT:h}" ]; then
+    _pkg_no "$(_inert "$PKG_DRAFT_OUT"): its directory does not exist or is not writable"
+  fi
+  if [ -n "$REPORT_OUT" ] && [ "${PKG_DRAFT_OUT:A}" = "${REPORT_OUT:A}" ]; then
+    _pkg_no "and --report-file name the same file — pick another path"
+  fi
+fi
 # Under --ndjson without --report-file the report goes to `<log>.report.txt` (stdout is the stream),
 # never one of the log's own files; `:A` makes /var/log and /private/var/log equal.
 _report_out_resolve() {
   [ "$REPORT" = "true" ] || return 0
   [ -z "$REPORT_OUT" ] && [ "$NDJSON" = "true" ] && REPORT_OUT="${LOGFILE:a}.report.txt"
-  [ -n "$REPORT_OUT" ] || return 0
-  local _o="${REPORT_OUT:A}" _l="${LOGFILE:A}" _s
+  local _o="${REPORT_OUT:A}" _l="${LOGFILE:A}" _s _p="${PKG_DRAFT_OUT:A}"
   for _s in "" .1 .pid .report; do
-    if [ "$_o" = "${_l}${_s}" ]; then
+    if [ -n "$REPORT_OUT" ] && [ "$_o" = "${_l}${_s}" ]; then
       printf '# culprit: --report-file %s is one of the log'\''s own files — pick another path\n' "$(_inert "$REPORT_OUT")" >&2
       exit 1
     fi
+    if [ -n "$PKG_DRAFT_OUT" ] && [ "$_p" = "${_l}${_s}" ]; then
+      printf '# culprit: --pkg-draft %s is one of the log'\''s own files — pick another path\n' "$(_inert "$PKG_DRAFT_OUT")" >&2
+      exit 1
+    fi
   done
+  if [ -n "$PKG_DRAFT_OUT" ] && [ -n "$REPORT_OUT" ] && [ "$_p" = "$_o" ]; then
+    printf '# culprit: --pkg-draft and the report name the same file — pick another path\n' >&2
+    exit 1
+  fi
   return 0
 }
 NO_QUERIES=$(to_bool "${NOQUERIES_RAW:-false}")
-[ "$NO_QUERIES" = "true" ] && export CULPRIT_NOQUERIES=1 || export CULPRIT_NOQUERIES=0
+_export_flag CULPRIT_NOQUERIES "$NO_QUERIES"
 
 unsetopt xtrace verbose 2>/dev/null || true
 
 # ---------------------------------------
-# Environment
+# ENVIRONMENT
 # ---------------------------------------
 get_console_user() { /usr/bin/stat -f %Su /dev/console 2>/dev/null || /usr/bin/id -un; }
 # An inherited CONSOLE_USER is honoured only if it names a real account: root acts on its home.
@@ -588,8 +672,8 @@ fi
 
 # xcode-select first, to avoid the /usr/bin/python3 CLT-install popup.
 PYTHON3_BIN=""
-# Every python3 run takes -I: root imports nothing the caller planted.
-_python3_validate() { "$1" -I -c 'import json,sys' >/dev/null 2>&1 && PYTHON3_BIN="$1" && return 0; return 1; }
+# Every python3 run takes -I -S: root imports nothing the caller planted, not even a site-packages .pth.
+_python3_validate() { "$1" -I -S -c 'import json,sys' >/dev/null 2>&1 && PYTHON3_BIN="$1" && return 0; return 1; }
 _clt=false; /usr/bin/xcode-select -p >/dev/null 2>&1 && _clt=true
 if [ "$_clt" = true ] && [ -x /usr/bin/python3 ] && _python3_validate /usr/bin/python3; then :
 elif command -v python3 >/dev/null 2>&1; then
@@ -619,6 +703,9 @@ if [ -n "$PYTHON3_BIN" ] && [ "$PYTHON3_BIN" != /usr/bin/python3 ]; then
   unset _pr _pperm _powner
 fi
 
+# ---------------------------------------
+# PRIVATE TMPDIR, EARLY TRAPS, ORPHAN RECLAIM
+# ---------------------------------------
 # No fallback name: a predictable /tmp/culprit.<pid> could be pre-created, and root writes the
 # parser there and executes it. mktemp must give a directory we own, mode 700.
 CULPRIT_TMPDIR=$(/usr/bin/mktemp -d "/tmp/culprit.${$}.XXXXXX") || {
@@ -639,6 +726,17 @@ _exit_cleanup() {
   [ -n "${_PIDFILE:-}" ] && /bin/rm -f "$_PIDFILE" 2>/dev/null || true
 }
 trap '_exit_cleanup' EXIT
+# A trap's `exit` waits for the function it interrupted to return: one blocked writing to a stalled stdout never
+# does. exec ends the run at once (its cleanup done first).
+_exit_now() { exec /bin/sh -c "exit $1"; }
+# Until the capture's own traps: TERM, INT and PIPE would kill a non-interactive zsh without its EXIT trap.
+trap '_exit_cleanup; _exit_now 143' TERM
+trap '_exit_cleanup; _exit_now 130' INT
+# zsh would override nohup's SIG_IGN: the detached child keeps ignoring HUP.
+if [ -n "${CULPRIT_DETACHED:-}" ]; then trap '' HUP; else trap '_exit_cleanup; _exit_now 129' HUP; fi
+# PIPE ignored, not trapped: zsh runs that trap inside the failing write, where touching an fd deadlocks.
+# The write then fails instead, and _say exits 141 through the EXIT trap.
+trap '' PIPE
 # _tty_lost before the capture's own traps: stop as SIGPIPE would.
 trap 'exit 141' USR2
 
@@ -687,6 +785,10 @@ unset _stale _sp _pat _orph _op _ep _left
 
 zmodload zsh/datetime 2>/dev/null && HAVE_ZSH_STRFTIME=true || HAVE_ZSH_STRFTIME=false
 
+# ---------------------------------------
+# LOG PATH
+# ---------------------------------------
+
 SCRIPT_VERSION=$(/usr/bin/head -20 "$0" 2>/dev/null | /usr/bin/grep "^# Version:" | /usr/bin/sed -E 's/^# Version: //' | /usr/bin/head -1) || true
 [ -z "$SCRIPT_VERSION" ] && SCRIPT_VERSION="unknown"
 
@@ -730,7 +832,7 @@ elif [ -e "$LOGFILE" ] && ! _is_culprit_log "$LOGFILE"; then
 fi
 
 # ---------------------------------------
-# Resolve the [app] / --apps targets into TARGET_APPS
+# RESOLVE THE [APP] / --APPS TARGETS INTO TARGET_APPS
 # ---------------------------------------
 # A `|` in a path would shift the registry fields: refuse before a line is built.
 # `comma` adds `,` (not for --apps entries, where it is the separator).
@@ -914,6 +1016,10 @@ if [ "$ALL_MODE" != "true" ]; then
     _resolve_target "$APP_FILTER"
   fi
 fi
+# The draft names one installer: its bundle path and id.
+if [ -n "$PKG_DRAFT_OUT" ] && [ "${#TARGET_APPS[@]}" -ne 1 ]; then
+  printf '# culprit: --pkg-draft needs the installer as the one target, not %s\n' "${#TARGET_APPS[@]}" >&2; exit 1
+fi
 
 # Root never works from the caller's directory: every path is absolute from here on.
 # `$0` is read outside the function (inside it, it is the function's name).
@@ -926,7 +1032,7 @@ _leave_cwd() {
 _leave_cwd
 
 # ---------------------------------------
-# Exact bundle identifiers, for tcc_modify rule (a)
+# EXACT BUNDLE IDENTIFIERS, FOR TCC_MODIFY RULE (A)
 # ---------------------------------------
 # A TCC bundle_id identity must match a target's real CFBundleIdentifier, never its app name
 # ("com.evil.Zoom" must not attribute to Zoom). An unreadable id contributes nothing; a CLI target has none.
@@ -944,6 +1050,9 @@ done
 export CULPRIT_TARGET_BUNDLE_IDS="${(pj:\n:)_bundle_ids}"
 unset _bundle_ids _bt _blbl _bpath _bid
 
+# ---------------------------------------
+# EVENT SUBSCRIPTION
+# ---------------------------------------
 # clone and link ride with unlink/rename (a persistence item can be copied into place).
 # `copyfile` is absent: macOS 26 lists it but emits none. setmode/setowner/setflags/setacl and
 # deleteextattr cover the API forms of `chmod u+s` and `xattr -d`, which fire no exec.
@@ -952,6 +1061,8 @@ unset _bundle_ids _bt _blbl _bpath _bid
 [ "$WATCH_READS" = "true" ] && EVENT_TYPES+=(readdir)
 # open fires on every file access: opt-in, meant for a single target.
 [ "$WATCH_OPENS" = "true" ] && EVENT_TYPES+=(open)
+# close: what an app wrote. Opt-in: every close on the Mac is parsed.
+[ "$WATCH_WRITES" = "true" ] && EVENT_TYPES+=(close)
 # tcc_modify: a privacy change touches no file and runs no command; tccd's event is the only record.
 # macOS 15.4+ only: the preflight below drops it elsewhere.
 [ "$WATCH_TCC" = "true" ] && EVENT_TYPES+=(tcc_modify)
@@ -987,22 +1098,23 @@ _EXCLUDES_CSV="${(j:,:)DEFAULT_EXCLUDES}"
 [ -n "${EXCLUDE_EXTRA:-}" ] && _EXCLUDES_CSV="${_EXCLUDES_CSV},${EXCLUDE_EXTRA}"
 
 # ---------------------------------------
-# Utilities & logging
+# UTILITIES & LOGGING
 # ---------------------------------------
+# Both set _TS rather than print: log_line runs once per line, and `$(…)` is a fork each time.
 get_timestamp() {
-  if [ "$HAVE_ZSH_STRFTIME" = "true" ]; then local _t; strftime -s _t '%Y-%m-%d %H:%M:%S' "$EPOCHSECONDS"; printf '%s' "$_t"
-  else /bin/date '+%Y-%m-%d %H:%M:%S'; fi
+  if [ "$HAVE_ZSH_STRFTIME" = "true" ]; then strftime -s _TS '%Y-%m-%d %H:%M:%S' "$EPOCHSECONDS"
+  else _TS="$(/bin/date '+%Y-%m-%d %H:%M:%S')"; fi
 }
 
 # --ndjson "ts" for lines log_line wraps itself: ISO 8601 UTC with ms
-# (`date` has no %N, so ms come from EPOCHREALTIME, else .000).
+# (`date` has no %N, so ms come from EPOCHREALTIME, else .000). strftime has no -u: a local TZ.
 get_timestamp_utc() {
   if [ "$HAVE_ZSH_STRFTIME" = "true" ] && [ -n "${EPOCHREALTIME:-}" ]; then
-    local _t _ms="${EPOCHREALTIME#*.}"
-    _t=$(/bin/date -u -r "${EPOCHREALTIME%.*}" '+%Y-%m-%dT%H:%M:%S')
-    printf '%s.%sZ' "$_t" "${_ms[1,3]}"
+    local _r="$EPOCHREALTIME" TZ=UTC0
+    strftime -s _TS '%Y-%m-%dT%H:%M:%S' "${_r%.*}"
+    _r="${_r#*.}"; _TS+=".${_r[1,3]}Z"
   else
-    /bin/date -u '+%Y-%m-%dT%H:%M:%S.000Z'
+    _TS="$(/bin/date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
   fi
 }
 
@@ -1017,7 +1129,10 @@ _stdout_gone() { exec 1>/dev/null; }
 _tty_lost() { _stdout_gone; kill -USR2 $$ 2>/dev/null; return 0; }
 
 # For static strings wrapped into `"msg"` (untrusted paths go through the parser's json.dumps).
+# -v: into _JE instead of stdout, so log_line needs no fork.
 _json_escape() {
+  local _v=0
+  if [ "$1" = "-v" ]; then _v=1; shift; fi
   local s="$1"
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
@@ -1033,13 +1148,13 @@ _json_escape() {
       c="${s[i]}"
       if [[ "$c" == [[:INVALID:]] ]]; then out+="\\ufffd"
       elif [[ "$c" == [[:cntrl:]] ]]; then
-        u="$(printf '%04x' "'$c")"
+        printf -v u '%04x' "'$c"
         if (( ${#u} > 4 )); then out+="$c"; else out+="\\u$u"; fi
       else out+="$c"; fi
     done
     s="$out"
   fi
-  printf '%s' "$s"
+  if (( _v )); then _JE="$s"; else printf '%s' "$s"; fi
 }
 
 # Remove only the directories the probe created (`rmdir` refuses non-empty ones, so nothing pre-existing is reached).
@@ -1056,13 +1171,15 @@ _undo_probe_dirs() {
 # What a root write into <p> must be able to trust, said when it cannot:
 #  - an existing <p> is a plain file of ours with one link (else a pre-created
 #    file would receive the root capture, `⚠ secret` lines included).
-#  - <p>.1, the rotation target, is a plain file or absent (`mv -f` into a
+#  - <p>.1, the rotation target, is a plain file of ours or absent (`mv -f` into a
 #    directory or link would move the previous capture inside it).
+#  - the parent is reached through no link but macOS's own /tmp, /var, /etc (later
+#    steps use the typed path: a link in a sticky folder could be re-pointed).
 #  - every directory up from the resolved parent belongs to root, this run or the
 #    sudo user, and only a sticky one (/tmp, /Users/Shared) is writable by others
 #    (else the log could be swapped for a link between two appends).
 _log_path_safe() {
-  local p="$1" d o m _why=""
+  local p="$1" d o m t _why=""
   if [ -h "$p" ]; then _why="it is a symbolic link"
   elif [ -e "$p" ]; then
     if [ ! -f "$p" ]; then _why="it is not a plain file"
@@ -1070,10 +1187,15 @@ _log_path_safe() {
     elif [ "$(/usr/bin/stat -f %l "$p" 2>/dev/null)" != 1 ]; then _why="it has another hard link"
     fi
   fi
-  if [ -z "$_why" ] && { [ -h "${p}.1" ] || { [ -e "${p}.1" ] && [ ! -f "${p}.1" ]; }; }; then
-    _why="${p:t}.1, where the previous capture is kept, is not a plain file"
+  if [ -z "$_why" ] && { [ -h "${p}.1" ] || { [ -e "${p}.1" ] && { [ ! -f "${p}.1" ] || [ ! -O "${p}.1" ]; }; }; }; then
+    _why="${p:t}.1, where the previous capture is kept, is not a plain file of ours"
   fi
-  d="${p:h:A}"
+  d="${p:h:A}" t="${p:h:a}"
+  case "$t" in /tmp|/tmp/*|/var|/var/*|/etc|/etc/*) if [ "/private$t" = "$d" ]; then t="$d"; fi ;; esac
+  # Case-insensitive, as APFS is by default (`:A` returns the folder's own case).
+  if [ -z "$_why" ] && [ "${(L)t}" != "${(L)d}" ]; then
+    _why="its folder is reached through a symbolic link — name the folder itself: $d"
+  fi
   while [ -z "$_why" ]; do
     o="" m=""
     read -r o m <<< "$(/usr/bin/stat -f '%u %p' "$d" 2>/dev/null)"
@@ -1092,7 +1214,7 @@ _log_path_safe() {
   return 1
 }
 _can_log_to() {
-  local p="$1" _existed=1
+  local p="$1"
   [ -e "$p" ] && [ ! -f "$p" ] && return 1
   _is_culprit_log "$p" || return 1
   # The probe creates the directory when needed and removes only what it created
@@ -1106,9 +1228,17 @@ _can_log_to() {
     /bin/mkdir -p "$_d" 2>/dev/null || _dtop=""
   fi
   _log_path_safe "$p" || { _undo_probe_dirs "$_d" "$_dtop"; return 1; }
-  [ -e "$p" ] || _existed=0
-  ( : >> "$p" ) 2>/dev/null || { _undo_probe_dirs "$_d" "$_dtop"; return 1; }
-  [ "$_existed" = 0 ] && /bin/rm -f "$p" 2>/dev/null
+  # By fd, never following a link swapped in since the checks: an existing log is opened for append. An absent one
+  # (or one rotated away since) is tried under a name of this run's own, O_EXCL: a probe file at <p> would be opened,
+  # or removed, by a run started alongside.
+  local _fd _ok=0 _t=""
+  if zmodload zsh/system 2>/dev/null; then
+    if sysopen -a -w -o nofollow,nonblock -u _fd -- "$p" 2>/dev/null; then _ok=1
+    elif [ ! -e "$p" ] && [ ! -h "$p" ] && sysopen -w -o creat,excl,nofollow -m 600 -u _fd -- "${p}.probe.$$" 2>/dev/null; then _ok=1 _t="${p}.probe.$$"; fi
+  fi
+  [ "$_ok" = 1 ] || { _undo_probe_dirs "$_d" "$_dtop"; return 1; }
+  exec {_fd}>&-
+  [ -n "$_t" ] && /bin/rm -f "$_t" 2>/dev/null
   _undo_probe_dirs "$_d" "$_dtop"
   return 0
 }
@@ -1135,10 +1265,22 @@ _try_logfile() {
   _is_culprit_log "$p" || return 1
   [ -e "$p" ] && [ ! -f "$p" ] && return 1
   _log_path_safe "$p" || return 1
-  if [ -f "$p" ] && [ -s "$p" ]; then /bin/mv -f "$p" "${p}.1" 2>/dev/null || true; fi
-  # umask, not chmod afterwards: create-then-chmod leaves a world-readable window on a capture of the
-  # whole Mac. The rotated `.1` keeps the 0600 mode.
-  ( umask 077; : > "$p" ) 2>/dev/null
+  zmodload zsh/system 2>/dev/null || return 1
+  local _fd
+  if [ -f "$p" ] && [ -s "$p" ]; then
+    # .1 made ours first (O_EXCL), so in a sticky folder nobody can put a directory there before the rename;
+    # `mv -h` replaces a link at .1 instead of moving the log into the folder it points to.
+    if [ ! -e "${p}.1" ] && [ ! -h "${p}.1" ] && sysopen -w -o creat,excl,nofollow -m 600 -u _fd -- "${p}.1" 2>/dev/null; then
+      exec {_fd}>&-
+    fi
+    [ -f "${p}.1" ] && [ ! -h "${p}.1" ] && [ -O "${p}.1" ] || return 1
+    /bin/mv -fh "$p" "${p}.1" 2>/dev/null || [ ! -e "$p" ] || return 1
+  fi
+  # Mode 600 at creation (no world-readable window on a capture of the whole Mac); O_EXCL|O_NOFOLLOW: a link
+  # planted at <p> since the checks is neither followed nor truncated. An existing empty one is opened as is.
+  sysopen -w -o creat,excl,nofollow -m 600 -u _fd -- "$p" 2>/dev/null \
+    || sysopen -a -w -o nofollow,nonblock -u _fd -- "$p" 2>/dev/null || return 1
+  exec {_fd}>&-
 }
 prepare_logfile() {
   local want="$1" p
@@ -1170,7 +1312,7 @@ _syslog() {
 }
 # Core log. ONLY_CMDS keeps just the "Cmd: …" payload.
 log_line() {
-  local msg="$1" ts
+  local msg="$1"
   # --ndjson: every line is one JSON object whatever -v/-q says: a JSON payload passes through,
   # any other line is wrapped as an info object.
   if [ "${NDJSON:-false}" = "true" ]; then
@@ -1179,7 +1321,8 @@ log_line() {
     [ -z "$nout" ] && return 0
     case "$nout" in
       \{*) ;;
-      *) nout="{\"type\":\"info\",\"ts\":\"$(get_timestamp_utc)\",\"msg\":\"$(_json_escape "$nout")\"}" ;;
+      *) get_timestamp_utc; _json_escape -v "$nout"
+         nout="{\"type\":\"info\",\"ts\":\"$_TS\",\"msg\":\"$_JE\"}" ;;
     esac
     printf "%s\n" "$nout" 2>/dev/null || _tty_lost
     _log_fd_write "%s\n" "$nout"
@@ -1201,22 +1344,22 @@ log_line() {
     _syslog "$out"
     return 0
   fi
-  ts="$(get_timestamp)"
-  printf "[%s] %s\n" "$ts" "$msg" 2>/dev/null || _tty_lost
-  _log_fd_write "[%s] %s\n" "$ts" "$msg"
+  get_timestamp
+  printf "[%s] %s\n" "$_TS" "$msg" 2>/dev/null || _tty_lost
+  _log_fd_write "[%s] %s\n" "$_TS" "$msg"
   _syslog "$msg"
 }
 
 # ---------------------------------------
-# The Python parser
+# THE PYTHON PARSER
 # ---------------------------------------
 # Attribution: an exec is credited to a target when the acting process, its parent (ppid) or its
 # responsible process is tracked, or the new image matches a target (Team ID / bundle path), which also
 # seeds tracking. Field extraction is defensive: eslogger's JSON shape varies by macOS.
 PARSER="$CULPRIT_TMPDIR/parser.py"
 /bin/cat > "$PARSER" <<'PY'
-import sys, json, time, shlex, re, os, math, signal, stat, functools, tempfile, collections, heapq
-import urllib.parse, unicodedata, hashlib, threading
+import sys, json, time, shlex, re, os, math, signal, stat, functools, collections, heapq, errno
+import urllib.parse, unicodedata, hashlib, threading, pwd, grp, plistlib
 
 # UTF-8 whatever the locale (python runs with -I): a non-UTF-8 byte reads as U+DC80-U+DCFF and never raises.
 for _stream in (sys.stdin, sys.stdout): _stream.reconfigure(encoding="utf-8", errors="surrogateescape")
@@ -1249,7 +1392,6 @@ mdm_noted = False
 # Only the --mdm variables may force a single-quoted segment open (re-quoting any `$` would break
 # captured awk programs like '{print $3}'). Every segment is matched and the callback decides, so one
 # path's closing quote never pairs with the next one's opening quote.
-_SQ_SEG_RE = re.compile(r"'([^']*)'")
 _MDM_VAR_RE = re.compile(r'\$(?:loggedInUser|userDir|userCache|userTemp)')
 # Everything double quotes would still interpret is escaped on promotion, so a path holding
 # backticks or `$` cannot become a command substitution in a root fleet script.
@@ -1390,6 +1532,12 @@ WATCH_OPENS = len(argv) > 8 and argv[8] == "1"
 # By environment, not argv, whose positions are fixed. Defaults to on; off for CULPRIT_TCC=0 (--events -tcc, --destructive-only).
 WATCH_TCC = os.environ.get("CULPRIT_TCC", "1") != "0"
 WATCH_BTM = os.environ.get("CULPRIT_BTM", "1") != "0"
+WATCH_WRITES = os.environ.get("CULPRIT_WRITES") == "1"
+# Capture start: a directory born after it is "new" (set by the launcher just before eslogger).
+try: _T0 = float(os.environ.get("CULPRIT_T0") or 0) or time.time()
+except ValueError: _T0 = time.time()
+# eslogger cannot filter: a close that wrote nothing is dropped on its text, before json.loads.
+_CLOSE_FAST = WATCH_WRITES and not DEBUG
 # tcc_modify rule (a): exact CFBundleIdentifier per target from each bundle's Info.plist, one
 # "label\tid" pair per line; never derived from the app name. Empty with no bundle target.
 TARGET_BUNDLE_IDS = {}
@@ -1917,7 +2065,7 @@ DESTRUCTIVE = {
     # Firewall: the whole --set* family at once
     "socketfilterfw": {"--set*", "--add", "--remove"},
     "sysctl": {"-w"},
-    "sed": {"-i"},
+    "sed": {"~^-[A-Za-z]*i", "~^--in-place"},   # -i, -Ei, -i.bak, -ibak, --in-place[=SUF]
     "dscl": {"-delete"},
     "plutil": {"-remove"},
     # setuid and world-writable matter most; each has an octal and a symbolic spelling, hence the regexes.
@@ -1996,9 +2144,11 @@ def is_destructive(path, args):
 # ============================================================================
 # unlink, rename, clone, link and the permission events, each reduced to the command that reproduces it.
 
+_rel_ev = False   # this event already counted its refused path (reset per event)
 def any_path(node, depth=0):
     # Bodies nest the path differently per event type and macOS version: walk for the first "path" string.
     # Lists are walked too (a `target` may become a list of one file); depth capped at 8.
+    global _rel_ev
     if depth > 8: return ""
     if isinstance(node, list):
         for v in node:
@@ -2007,7 +2157,13 @@ def any_path(node, depth=0):
         return ""
     if not isinstance(node, dict): return ""
     p = node.get("path")
-    if isinstance(p, str) and p: return p
+    if isinstance(p, str) and p:
+        if p.startswith("/"): return p
+        # eslogger paths are absolute: another one is a shape change, refused rather than resolved against a guess.
+        if not _rel_ev:
+            _rel_ev = True
+            degrade("a path that is not absolute was refused")
+        return ""
     for v in node.values():
         if isinstance(v, (dict, list)):
             r = any_path(v, depth + 1)
@@ -2039,10 +2195,12 @@ def _temp_tok(t, digits, words=_TEMP_WORDS):
     for p in ("tmp", "temp"):
         if tl.startswith(p) and (len(t) == len(p) or _filler(t[len(p):], 1, True)): return True
     return _filler(t, 4 if digits else 6, digits)
+def _scratch_name(path, b):
+    return transient(path) or b.endswith(_TEMP_SUFFIXES) or bool(_SAFE_SAVE_RE.search(b))
 def temp_name(src, dst):
     sb = src.rsplit("/", 1)[-1]
     db = dst.rsplit("/", 1)[-1]
-    if transient(src) or sb.endswith(_TEMP_SUFFIXES) or _SAFE_SAVE_RE.search(sb): return True
+    if _scratch_name(src, sb): return True
     core = sb[1:] if sb.startswith(".") else sb
     if db and len(core) > len(db) and core.startswith(db) and core[len(db)] in ".-_~#":
         return all(_temp_tok(t, True, _STEM_WORDS) for t in _NAME_SEP_RE.split(core[len(db):]) if t)
@@ -2210,9 +2368,10 @@ def persistence_actor(ev, kind, proc):
     # Credit for a file landing where software installs itself when normal attribution found nobody: a launch agent
     # that appears is a fact whatever placed it (a Finder drag emits `clone` from DesktopServicesHelper, an Apple
     # binary outside any bundle). Persistence locations only; the actor is NAMED from its executable.
-    if kind != "rename" and kind not in _COPY_KINDS: return None
+    if kind != "rename" and kind != "close" and kind not in _COPY_KINDS: return None
     body = ev.get(kind)
-    d = rename_dest(body) if kind == "rename" else copy_dest(body)
+    d = (rename_dest(body) if kind == "rename"
+         else any_path(body.get("target")) if kind == "close" else copy_dest(body))
     if not is_persistence(d): return None
     p = exe_path(proc)
     return app_bundle_name(p) or (p.rsplit("/", 1)[-1] if p else None)
@@ -2556,8 +2715,26 @@ def shell_c_index(args):
         i += 1
     return -1
 
+_UNIQ_VALUE_FLAGS = ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars")
+def writes_file_filter(binary, args):
+    # A filter that writes a file is not a pipeline stage: `sort -o FILE`, `uniq IN OUT`.
+    if binary == "sort":
+        return any(a == "--output" or a.startswith("--output=") or re.match(r"^-[A-Za-z]*o", a)
+                   for a in args[1:] if a.startswith("-") and a != "--")
+    if binary == "uniq":
+        ops, i, rest = 0, 1, args
+        while i < len(rest):
+            a = rest[i]
+            if a == "--": ops += len(rest) - i - 1; break
+            if a in _UNIQ_VALUE_FLAGS: i += 2; continue
+            if not (a.startswith("-") and a != "-"): ops += 1
+            i += 1
+        return ops >= 2
+    return False
+
 def noise_rule(binary, args):
     if binary not in NOISE: return False
+    if writes_file_filter(binary, args): return False
     return triggered(NOISE[binary], args)
 
 def payload_argv(path, args):
@@ -2653,6 +2830,8 @@ def track(pid, label, ver=None):
     if ver is None: tracked_ver.pop(pid, None)
     else: tracked_ver[pid] = ver
     if len(tracked) > TRACK_CAP:
+        # A forgotten pid's later commands go unattributed.
+        degrade("process table full, the oldest tracked processes were forgotten")
         for _k in list(tracked)[:max(1, TRACK_CAP // 10)]:
             del tracked[_k]
             tracked_ver.pop(_k, None)
@@ -2703,15 +2882,80 @@ def _write_paths(cmd):
     _wpaths[k] = r
     return r
 
-def reordered(cmd, since):
-    mine = _write_paths(cmd)
-    if not mine: return False
-    for c in since:
-        if c == cmd: continue
+# The paths written by recent_lines, indexed so a repeat is checked per path, not against every line of the window
+# (that scan made each repeat cost the whole last second of output). Built lazily, when a repeat first needs it.
+# path -> [seq, cmd, seq2, cmd2]: its last printing, and the last one by a different line (the `c == cmd` exclusion).
+_rl_exact = {}        # a written path
+_rl_under = {}        # each proper "/"-prefix of a written path
+_rl_upto = 0          # last seq indexed
+_rl_bytes = 0
+_rl_cap = [TRACK_CAP, _WPATHS_BYTES]
+
+def _rl_note(ix, a, q, c):
+    e = ix.get(a)
+    if e is None: ix[a] = [q, c, 0, None]
+    elif e[1] == c: e[0] = q
+    else: e[2], e[3], e[0], e[1] = e[0], e[1], q, c
+
+def _rl_last(ix, a, cmd):
+    e = ix.get(a)
+    if e is None: return 0
+    return e[0] if e[1] != cmd else e[2]
+
+def _rl_index():
+    global _rl_upto, _rl_bytes
+    rebuilt = len(_rl_exact) + len(_rl_under) > _rl_cap[0] or _rl_bytes > _rl_cap[1]
+    if rebuilt:
+        # Only lines still in the window matter: rebuild from it; the cap doubles so a full window does not rebuild per call.
+        _rl_exact.clear(); _rl_under.clear(); _rl_upto = 0; _rl_bytes = 0
+    new = []
+    for q, _t, c in reversed(recent_lines):
+        if q <= _rl_upto: break
+        new.append((q, c))
+    for q, c in reversed(new):
+        _rl_bytes += len(c)
         for p in _write_paths(c):
-            for m in mine:
-                if p == m or p.startswith(m + "/") or m.startswith(p + "/"): return True
+            _rl_note(_rl_exact, p, q, c)
+            i = p.find("/", 1)
+            while i > 0:
+                _rl_note(_rl_under, p[:i], q, c)
+                i = p.find("/", i + 1)
+    if new: _rl_upto = new[0][0]
+    if rebuilt:
+        _rl_cap[0] = max(TRACK_CAP, 2 * (len(_rl_exact) + len(_rl_under)))
+        _rl_cap[1] = max(_WPATHS_BYTES, 2 * _rl_bytes)
+
+def _rl_hit(exact, under, mine, cmd, lo):
+    for m in mine:
+        if _rl_last(exact, m, cmd) >= lo or _rl_last(under, m, cmd) >= lo: return True
+        i = m.find("/", 1)
+        while i > 0:
+            if _rl_last(exact, m[:i], cmd) >= lo: return True
+            i = m.find("/", i + 1)
     return False
+
+def reordered_live(cmd, s):
+    # Whether a different line wrote an overlapping path among the recent_lines printed after seq `s`, by the index.
+    mine = _write_paths(cmd)
+    if not mine or not recent_lines: return False
+    _rl_index()
+    lo = max(s + 1, recent_lines[0][0])   # recent_lines holds consecutive seqs
+    return _rl_hit(_rl_exact, _rl_under, mine, cmd, lo)
+
+# The same index over a list that only grows (the report, its recovery), keyed on positions (slot 0 is never >= lo).
+class _PosIx:
+    def __init__(self): self.exact = {}; self.under = {}
+    def add(self, q, c):
+        for p in _write_paths(c):
+            _rl_note(self.exact, p, q, c)
+            i = p.find("/", 1)
+            while i > 0:
+                _rl_note(self.under, p[:i], q, c)
+                i = p.find("/", i + 1)
+    def reordered(self, cmd, after):
+        # Whether a different entry wrote an overlapping path after position `after`.
+        mine = _write_paths(cmd)
+        return bool(mine) and _rl_hit(self.exact, self.under, mine, cmd, after + 1)
 
 _line_seq = 0
 last_seq = {}         # dedup key -> sequence number of its last printing
@@ -2724,7 +2968,7 @@ def repeated(key, cmd, now):
     key = _dk(key)
     if key in last_seen and now - last_seen[key] < DEDUP_S:
         s = last_seq.get(key, 0)
-        if not reordered(cmd, (c for q, _t, c in recent_lines if q > s)): return True
+        if not reordered_live(cmd, s): return True
     if len(last_seen) > TRACK_CAP:
         last_seen.clear(); last_seq.clear()
     _line_seq += 1
@@ -2754,8 +2998,11 @@ NDJSON = os.environ.get("CULPRIT_NDJSON") == "1"
 QUIET = REPORT and not NDJSON
 # --report-file (or --ndjson's default <log>.report.txt): where the report goes instead of stdout.
 REPORT_OUT = os.environ.get("CULPRIT_REPORT_OUT", "") if REPORT else ""
+# --pkg-draft: the build script written at stop (_pkg_draft_lines).
+PKG_DRAFT = os.environ.get("CULPRIT_PKG_DRAFT", "") if REPORT else ""
 rep = []              # ordered [(cmd, destr, net, via, note, start, pid, synth, persist, secret)]
 rep_seen = {}         # cmd -> index of its last entry in rep
+rep_ix = _PosIx()     # rep's written paths, for the reorder check
 REP_LINE_MAX = 32768  # far above any real command; ARG_MAX is 1 MiB
 REP_BYTES = 128 << 20 # the report's total, so thousands of huge argvs cannot take the machine's memory
 _rep_bytes = 0
@@ -2765,7 +3012,14 @@ ended = {}            # pid -> when it exited
 rep_tcc = {}
 # Login items keyed by path: FINAL state only; set on "add", deleted on "remove".
 rep_btm = {}
-_rep_fh = None
+# Files written keyed by path: FINAL state (path -> (label, class, root, via, mapped_only, pid)).
+rep_writes = {}
+# The accumulator (REPORT_FILE). `refused`: set when an accumulator exists but is not trusted, so the refusal is reported.
+class _RepAcc:
+    __slots__ = ("fh", "wfail", "synced", "thread", "refused")
+    def __init__(self):
+        self.fh = None; self.wfail = False; self.synced = 0.0; self.thread = None; self.refused = False
+_rep_acc = _RepAcc()
 # Events not fully readable, counted by reason so nothing observed goes missing silently. eslogger is not an
 # API (its man page: the structure "may change from release to release without warning").
 _degraded = {}
@@ -2779,8 +3033,32 @@ def degrade(reason):
         out("C\t# NOTE: an event was observed but could not be fully read (%s). "
             "The capture is incomplete — run with --debug to see the shape." % inert_word(reason))
 
-# Set when an accumulator exists but is not trusted, so the refusal is reported.
-_rep_refused = False
+# Events ES dropped because the client fell behind: eslogger's per-type seq_num skips them.
+_lost = {}
+_seq_last = {}
+# Only types our own process group never emits while eslogger runs: eslogger suppresses that group's events but they
+# still use seq_num, so readdir/open/close/exec/exit gaps are ours (parser, watcher, timer), not drops.
+_SEQ_COUNTED = frozenset(("unlink rename clone link setmode setowner setflags setacl deleteextattr tcc_modify "
+                          "btm_launch_item_add btm_launch_item_remove").split())
+def note_seq(d):
+    try:
+        ev = d.get("event")
+        seq = d.get("seq_num")
+        if not isinstance(ev, dict) or not ev or type(seq) is not int: return
+        kind = next(iter(ev))
+        if kind not in _SEQ_COUNTED: return
+        last = _seq_last.get(kind)
+        if last is not None and seq <= last: return
+        _seq_last[kind] = seq
+        if last is None or seq - last - 1 <= 0: return
+        if DEBUG: out("D\tseq gap: %s %d -> %d" % (inert_word(kind), last, seq))
+        first = not _lost
+        _lost[kind] = _lost.get(kind, 0) + seq - last - 1
+        if first:
+            flush_deletes()
+            out("C\t# ⚠ eslogger dropped %d %s events: the system discarded them because Culprit fell behind; "
+                "the capture is incomplete" % (seq - last - 1, inert_word(kind)))
+    except Exception: pass
 
 def _safe_dir_fd(d):
     """fd of directory d, walked from / one component at a time without following a link; each must belong to
@@ -2819,15 +3097,14 @@ def _rep_open(path, flags):
     any file at all. O_NOFOLLOW closes the symlink, the uid check closes the
     planted file, and st_nlink closes the hard link that would sidestep both.
     """
-    global _rep_refused
     dfd = _safe_dir_fd(os.path.dirname(path) or ".")
     if dfd is None:
-        if os.path.lexists(path): _rep_refused = True
+        if os.path.lexists(path): _rep_acc.refused = True
         return None
     try:
         fd = os.open(os.path.basename(path), flags | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
     except Exception:
-        if os.path.lexists(path): _rep_refused = True
+        if os.path.lexists(path): _rep_acc.refused = True
         return None
     finally:
         os.close(dfd)
@@ -2837,7 +3114,7 @@ def _rep_open(path, flags):
             return fd
     except Exception:
         pass
-    _rep_refused = True
+    _rep_acc.refused = True
     try: os.close(fd)
     except Exception: pass
     return None
@@ -2927,15 +3204,16 @@ def out(s):
 # writes it, often in world-writable /Users/Shared, so the open follows no symlink and refuses a file it does
 # not own or with a second hard link. Written WHOLE or not at all: lines go to a temporary file renamed over
 # the path at the end (_rep_out_commit); the accumulator stays for the next launch.
-_rep_out_fd = None
-_rep_out_tmp = None
-_rep_out_dfd = None
-_rep_out_bad = False
+class _RepOut:
+    __slots__ = ("fd", "tmp", "dfd", "bad")
+    def __init__(self):
+        self.fd = None; self.tmp = None; self.dfd = None; self.bad = False
+_rep_outf = _RepOut()
 _REPORT_END = "# ===== end of Culprit report ====="
 
-def _rep_out_target_ok(dfd):
+def _rep_out_target_ok(dfd, path=None):
     try:
-        st = os.lstat(os.path.basename(REPORT_OUT), dir_fd=dfd)
+        st = os.lstat(os.path.basename(path or REPORT_OUT), dir_fd=dfd)
     except FileNotFoundError:
         return True
     except Exception:
@@ -2943,15 +3221,13 @@ def _rep_out_target_ok(dfd):
     return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1
 
 def _rep_out_refused():
-    global _rep_out_bad
-    _rep_out_bad = True
+    _rep_outf.bad = True
     sys.stderr.write("culprit: could not write the report to %s — a link, not owned by "
                      "this run, or unwritable. The accumulator is kept: the next --report "
                      "launch renders it.\n" % _inert(REPORT_OUT))
 
 def _rep_out_get():
-    global _rep_out_fd, _rep_out_tmp, _rep_out_dfd
-    if _rep_out_fd is not None or _rep_out_bad: return _rep_out_fd
+    if _rep_outf.fd is not None or _rep_outf.bad: return _rep_outf.fd
     fd = tmp = dfd = None
     try:
         dfd = _safe_dir_fd(os.path.dirname(REPORT_OUT) or ".")
@@ -2962,7 +3238,7 @@ def _rep_out_get():
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
             st = os.fstat(fd)
             if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1:
-                _rep_out_fd, _rep_out_tmp, _rep_out_dfd = fd, tmp, dfd
+                _rep_outf.fd, _rep_outf.tmp, _rep_outf.dfd = fd, tmp, dfd
                 return fd
     except Exception:
         pass
@@ -2979,12 +3255,11 @@ def _rep_out_get():
 
 def _rep_out_commit():
     # The file becomes the report only now; a failed render leaves the path as it was and a `.part` beside it.
-    global _rep_out_fd, _rep_out_tmp, _rep_out_dfd
-    fd, tmp, dfd = _rep_out_fd, _rep_out_tmp, _rep_out_dfd
+    fd, tmp, dfd = _rep_outf.fd, _rep_outf.tmp, _rep_outf.dfd
     if fd is None: return
     _rep_out_flush()
-    _rep_out_fd = _rep_out_tmp = _rep_out_dfd = None
-    ok = not _rep_out_bad
+    _rep_outf.fd = _rep_outf.tmp = _rep_outf.dfd = None
+    ok = not _rep_outf.bad
     try: os.fsync(fd)
     except Exception: ok = False
     try: os.close(fd)
@@ -3004,15 +3279,14 @@ def _rep_out_commit():
     except Exception: pass
     try: os.close(dfd)
     except Exception: pass
-    if not _rep_out_bad: _rep_out_refused()
+    if not _rep_outf.bad: _rep_out_refused()
 
 def rep_out(s):
-    global _rep_out_bad
     if not REPORT_OUT:
         # Never onto the JSON stream; the shell names a file under --ndjson, this guards a run without one.
         if not NDJSON: raw_out("C\t" + s)
         return
-    if _rep_out_bad: return
+    if _rep_outf.bad: return
     fd = _rep_out_get()
     if fd is None: return
     # Buffered: nobody reads the `.part`, and a syscall per line is costly on a large report.
@@ -3021,21 +3295,20 @@ def rep_out(s):
 
 _rep_out_buf = []
 def _rep_out_flush():
-    global _rep_out_bad
     if not _rep_out_buf: return
     data = b"".join(_rep_out_buf)
     del _rep_out_buf[:]
-    if _rep_out_bad or _rep_out_fd is None: return
+    if _rep_outf.bad or _rep_outf.fd is None: return
     try:
         while data:
-            _n = os.write(_rep_out_fd, data)
+            _n = os.write(_rep_outf.fd, data)
             if _n <= 0: raise OSError("short write")
             data = data[_n:]
     except Exception:
-        if not _rep_out_bad:
+        if not _rep_outf.bad:
             sys.stderr.write("culprit: writing the report to %s failed — the accumulator "
                              "is kept: the next --report launch renders it.\n" % _inert(REPORT_OUT))
-        _rep_out_bad = True
+        _rep_outf.bad = True
 
 # --ndjson: the stable field set a command line becomes, kept apart from raw_out/out (prose `# …` lines, which
 # log_line wraps as {"type":"info"}). Only a reproducible command goes through json_out.
@@ -3281,10 +3554,9 @@ def _unesc(s):
     return "".join(out)
 
 def _rep_write(s):
-    global _rep_fh
     if not REPORT_FILE: return
     try:
-        if _rep_fh is None:
+        if _rep_acc.fh is None:
             # FORMAT marker on a fresh file; a file without it is read verbatim. Version 3 marks a file that MAY hold a
             # "T" record; _read_report_file treats 2 and 3 alike.
             fd = _rep_open(REPORT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
@@ -3293,30 +3565,32 @@ def _rep_write(s):
             try: _new = os.fstat(fd).st_size == 0
             except Exception: pass
             # surrogateescape both ways (_read_report_file): a filename is bytes, and a strict encoder would raise.
-            _rep_fh = os.fdopen(fd, "a", encoding="utf-8", errors="surrogateescape")
-            if _new: _rep_fh.write("V\t3\n")
-        _rep_fh.write(s)
+            _rep_acc.fh = os.fdopen(fd, "a", encoding="utf-8", errors="surrogateescape")
+            if _new: _rep_acc.fh.write("V\t3\n")
+        _rep_acc.fh.write(s)
         # Every record reaches the kernel at once (a killed process loses nothing); fsync is grouped.
-        _rep_fh.flush()
+        _rep_acc.fh.flush()
         _rep_dirty.set()
-        if time.monotonic() - _rep_synced >= REP_SYNC_S: _rep_sync()
+        if time.monotonic() - _rep_acc.synced >= REP_SYNC_S: _rep_sync()
         _rep_start_syncer()
-    except Exception: pass
+    except Exception as _e:
+        # From here a recovery would be partial (disk full): said once, live and in this run's footer.
+        if not _rep_acc.wfail:
+            _rep_acc.wfail = True
+            degrade("report accumulator write failed: %s"
+                    % errno.errorcode.get(getattr(_e, "errno", None) or 0, type(_e).__name__))
 
 # Group commit: a power cut or kernel panic loses at most the last REP_SYNC_S; a clean stop or SIGTERM syncs first.
 REP_SYNC_S = 0.2
 _rep_dirty = threading.Event()
-_rep_synced = 0.0
 _rep_lock = threading.RLock()   # re-entrant: SIGTERM can land while the main thread holds it
-_rep_thread = None
 
 def _rep_sync():
-    global _rep_synced
     with _rep_lock:
-        if not _rep_dirty.is_set() or _rep_fh is None: return
+        if not _rep_dirty.is_set() or _rep_acc.fh is None: return
         _rep_dirty.clear()
-        _rep_synced = time.monotonic()
-        try: os.fsync(_rep_fh.fileno())
+        _rep_acc.synced = time.monotonic()
+        try: os.fsync(_rep_acc.fh.fileno())
         except Exception: pass
 
 def _rep_syncer():
@@ -3326,13 +3600,12 @@ def _rep_syncer():
 
 def _rep_start_syncer():
     # Idle after a burst: the last records still reach the disk within the window.
-    global _rep_thread
-    if _rep_thread is None:
-        _rep_thread = threading.Thread(target=_rep_syncer, daemon=True)
-        _rep_thread.start()
+    if _rep_acc.thread is None:
+        _rep_acc.thread = threading.Thread(target=_rep_syncer, daemon=True)
+        _rep_acc.thread.start()
 
 def record(cmd, destr, net, via="", note="", pid=None, synth=False, persist=False,
-           secret=False, literal=False):
+           secret=False, literal=False, cwd=""):
     if not REPORT: return
     # `literal`: SYNTHESISED from a file event, so `cmd_quote` must not run over it (it would strip the quotes from
     # a path containing `*` or `?`). The flag picks the quoting FUNCTION: `shlex.quote` protects `$loggedInUser`.
@@ -3345,7 +3618,7 @@ def record(cmd, destr, net, via="", note="", pid=None, synth=False, persist=Fals
     else:
         cmd = _report_form(cmd, literal)
     _dc = _dk(cmd)
-    if _dc in rep_seen and not reordered(cmd, (rep[k][0] for k in range(rep_seen[_dc] + 1, len(rep)))):
+    if _dc in rep_seen and not rep_ix.reordered(cmd, rep_seen[_dc]):
         return
     _rep_bytes += len(cmd)
     if _rep_bytes > REP_BYTES:
@@ -3354,15 +3627,17 @@ def record(cmd, destr, net, via="", note="", pid=None, synth=False, persist=Fals
     # The time it was seen, so the script can reproduce the PAUSES. Appended fields keep old accumulators parseable.
     _t = time.time()
     rep_seen[_dc] = len(rep)
-    rep.append((cmd, destr, net, via, note, _t, pid, synth, persist, secret))
+    rep_ix.add(len(rep), cmd)
+    rep.append((cmd, destr, net, via, note, _t, pid, synth, persist, secret, cwd))
     if pid is not None: rep_pids.add(pid)
     # Five flag digits. `literal` must travel: recovery re-runs _report_form. A shorter record reads the missing
     # digits as absent.
-    _rep_write("%d%d%d%d%d\t%s\t%s\t%s\t%.3f\t%s\t%d\n"
+    # The raw cwd trails: the note's copy went through inert_word.
+    _rep_write("%d%d%d%d%d\t%s\t%s\t%s\t%.3f\t%s\t%d\t%s\n"
                % (1 if destr else 0, 1 if net else 0, 1 if persist else 0,
                   1 if secret else 0, 1 if literal else 0,
                   _esc(cmd), _esc(via), _esc(note), _t,
-                  "" if pid is None else pid, 1 if synth else 0))
+                  "" if pid is None else pid, 1 if synth else 0, _esc(cwd)))
 
 def note_exit(pid):
     # When a command's process FINISHED, only for pids a command was recorded under. Its own line: the
@@ -3392,6 +3667,30 @@ def record_btm(action, path, kind_s, short, label=""):
         rep_btm.pop(path, None)
     # "B": unknown to older readers, which skip unknown record types. The app label is a trailing fifth field.
     _rep_write("B\t%s\t%s\t%s\t%s\t%s\n" % (action, _esc(path), kind_s, _esc(short), _esc(label)))
+
+def record_write(op, path, label="", cls="", root="", via="", mapped=False, dst="", pid=None):
+    if not REPORT: return
+    # w written, m moved to dst, r removed: a recovery rebuilds the final state from them. The writer's pid is a
+    # trailing field, so an older accumulator still reads.
+    if op == "w": rep_writes[path] = (label, cls, root, via, mapped, pid)
+    _rep_write("W\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n" % (op, _esc(path), _esc(label), cls, 1 if mapped else 0,
+                                                           _esc(root), _esc(via), _esc(dst), "" if pid is None else pid))
+
+def _fold_acc(writes, op, label, root, sub, mode, flag):
+    # Folded acts ride the written-files accumulator (NUL-led key), so a recovery rebuilds them with no new record.
+    k = "\0%s\0%s\0%s\0%s" % (op, label, root, sub)
+    v = writes.get(k)
+    n, ms = 0, set()
+    if v:
+        _n, _, _m = v[3].partition("|")
+        n, ms = int(_n), set(x for x in _m.split(",") if x)
+    if mode: ms.add(mode)
+    writes[k] = (label, "fold" + op, root, "%d|%s" % (n + 1, ",".join(sorted(ms))), bool(flag) or bool(v and v[4]))
+
+def record_fold(op, label, root, sub, mode, flag):
+    if not REPORT: return
+    _fold_acc(rep_writes, op, label, root, sub, mode, flag)
+    _rep_write("W\t%s\t%s\t%s\t\t%d\t%s\t%s\t\n" % (op, _esc(sub), _esc(label), 1 if flag else 0, _esc(root), _esc(mode)))
 
 # A gap under 0.4 s is back-to-back spawn, not a wait (real pauses are 0.5-1.5 s); output in tenths. Past the
 # cap it is a human, and `sleep 600` has no place in a fleet script: capped, with the real figure stated.
@@ -3453,7 +3752,7 @@ def _drop_subsumed(entries):
         if a is None or not by_root:
             inside.append([]); continue
         p = a[0]
-        # The same line twice was kept for order (reordered()): neither subsumes the other.
+        # The same line twice was kept for order (rep_ix.reordered()): neither subsumes the other.
         hits = [j for j, whole in by_root.get(p, ()) if whole and j != i and entries[j][0] != entries[i][0]]
         k = p.find("/")
         while k != -1:
@@ -3599,7 +3898,7 @@ def _persist_actor(entry, tool=""):
     _toks = [t for t in entry[0].split() if t != "sudo" and not t.startswith("#")]
     return _toks[0].rsplit("/", 1)[-1] if _toks else "?"
 
-def _persist_rollup_lines(entries, btm):
+def _persist_rollup_lines(entries, btm, writes=None):
     # Final state, not "ever installed": a path placed and later removed is dropped.
     _persist_items = {}
     for e in entries:
@@ -3615,7 +3914,10 @@ def _persist_rollup_lines(entries, btm):
         if _rm and _rm in _persist_items:
             del _persist_items[_rm]
     _btm_items = sorted((btm or {}).items())   # [(path, (kind, short[, label])), …]
-    _n_persist = len(_persist_items) + len(_btm_items)
+    # A file written into a persistence location survives a reboot too, unless a command already named it.
+    _wr_items = sorted((p, v) for p, v in (writes or {}).items() if v[1] == "persistence"
+                       and p not in _persist_items and mdm_rewrite(p) not in _persist_items)   # --mdm rewrote the command's path
+    _n_persist = len(_persist_items) + len(_btm_items) + len(_wr_items)
     if not _n_persist: return []
     _lines = ["# What survives a reboot (%d):" % _n_persist]
     for _pp in sorted(_persist_items):
@@ -3627,7 +3929,688 @@ def _persist_rollup_lines(entries, btm):
         _lines.append("#   Login item (%s): %s — via %s%s"
                        % (inert_word(_kind_s), inert_word(mdm_rewrite(_pp)), inert_word(_short) or "?",
                           _app_suffix(_blbl)))
+    for _pp, _wv in _wr_items:
+        _lines.append("#   %s: %s — via %s%s"
+                       % (_persist_kind(_pp), inert_word(mdm_rewrite(_pp)), inert_word(_wv[3] or _wv[0]) or "?",
+                          _app_suffix(_wv[0])))
     return _lines
+
+def _writes_lines_for(writes):
+    if not writes: return []
+    _out, _groups = [], {}
+    _folds = []
+    for _p in sorted(writes):
+        if _p.startswith("\0"):
+            _folds.append(writes[_p] + (_p.split("\0")[1], _p.split("\0")[4]))
+            continue
+        _lbl, _cls, _root, _via, _map = writes[_p][:5]
+        _marks = (["⚠ system scope"] if system_scope(_p) else []) + (["⚠ persistence"] if _cls == "persistence" else [])
+        if _cls in ("own", "new", "bundle"):
+            _g = _groups.setdefault((_cls, _root, _lbl), [0])
+            _g[0] += 1
+            continue
+        if MARKS_ONLY and not _marks: continue
+        _l = "#   %s%s" % (inert_word(mdm_rewrite(_p)), " (mapped writable)" if _map else "")
+        if _via and not STABLE: _l += " — via %s" % inert_word(_via)
+        _l += _app_suffix(_lbl) + (("   " + "  ".join(_marks)) if _marks else "")
+        _out.append(_l)
+    # Marks belong to single paths: a summarised root carries none, so --marks-only drops it.
+    for _cls, _title in (("new", "new directory"), ("own", "own data"), ("bundle", "existing bundle")):
+        for (_c, _root, _lbl), _n in sorted(_groups.items()):
+            if _c != _cls or MARKS_ONLY: continue
+            _out.append("#   %s %s%s%s" % (_title, inert_word(mdm_rewrite(_root)),
+                                          "" if STABLE else " — %d file%s" % (_n[0], "" if _n[0] == 1 else "s"),
+                                          _app_suffix(_lbl)))
+    _res = ["# Files written (%d):" % len(_out)] + _out if _out else []
+    for _op, _title in (("p", "Modes set"), ("a", "Moved aside to a temp folder")):
+        _ls = []
+        for _lbl, _c, _root, _via, _ww, _o, _sub in _folds:
+            if _o != _op or (MARKS_ONLY and not (_ww if _op == "p" else True)): continue
+            _n, _, _ms = _via.partition("|")
+            _cnt = "" if STABLE else "%s%s" % (_n, (" mode change" + ("" if _n == "1" else "s")) if _op == "p" else " more")
+            if _op == "p":
+                _ls.append("#   %s… — %s%s%s%s" % (inert_word(mdm_rewrite(_root)), _cnt + " " if _cnt else "", "(%s)" % _ms.replace(",", ", "),
+                           _app_suffix(_lbl), "   ⚠ world-writable" if _ww else ""))
+            else:
+                _ls.append("#   %s%s to %s%s%s" % (_cnt + " from " if _cnt else "from ", inert_word(mdm_rewrite(_sub)) + "/", inert_word(mdm_rewrite(_root)),
+                           _app_suffix(_lbl), "   ⚠ system scope" if system_scope(_sub + "/") else ""))
+        if _ls: _res += ["# %s (%d):" % (_title, len(_ls))] + _ls
+    return _res
+
+# ============================================================================
+# PKG DRAFT
+# ============================================================================
+# --pkg-draft: a zsh script that builds a .pkg from what the installer left on this Mac. Culprit only writes it; the
+# admin reviews it and runs it as root there. Paths stay this Mac's literals: shq in code, inert_word in a comment.
+_acc_t0 = None       # an accumulator's "S" record: when the run it holds started
+_pkg_rec = None      # (entries, writes, t0) rebuilt by a recovery, merged into the draft written at stop
+_PKG_FORK = "/..namedfork/rsrc"
+_PKG_HOME_RE = re.compile(r"/Users/(?!Shared/)[^/]+/")
+_PKG_PREFS_RE = re.compile(r"Library/Preferences/[^/]+\.plist")
+_PKG_LICENCE_RE = re.compile(r"licen[cs]e|serial|registration|activation|\.lic$", re.I)
+_PKG_APP_RE = re.compile(r"(.*?\.app)/Contents/")
+_PKG_SCAN_MAX = 200000
+
+def _pkg_utc(t):
+    # The form /usr/bin/find's -newerXt parses (it refuses ISO 8601's `T`).
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(t))
+
+def _pkg_info(bundle):
+    try:
+        with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
+            d = plistlib.loads(f.read(1 << 20))
+    except Exception: return {}
+    return d if isinstance(d, dict) else {}
+
+def _pkg_at(base, p):
+    return '"%s"' % base if p in ("", "/") else '"%s"%s' % (base, shq(p))
+
+def _pkg_anc(d):
+    # Owner and mode of the live folder at capture end: a 0755 /Users/Shared in the payload would reset its 1777.
+    t = _pkg_at("$STAGE/root", d)
+    try: st = os.lstat(d)
+    except Exception: return ["# ⚠ %s is gone on this Mac: owner and mode not mirrored" % inert_word(d), "/bin/mkdir -p " + t]
+    if stat.S_ISLNK(st.st_mode):
+        return ["# ⚠ %s is a link on this Mac: check where the payload puts it" % inert_word(d), "/bin/mkdir -p " + t]
+    try: u = pwd.getpwuid(st.st_uid).pw_name
+    except Exception: u = str(st.st_uid)
+    try: g = grp.getgrgid(st.st_gid).gr_name
+    except Exception: g = str(st.st_gid)
+    return ["/bin/mkdir -p " + t, "/usr/sbin/chown %s %s" % (shq(u + ":" + g), t),
+            "/bin/chmod %04o %s" % (stat.S_IMODE(st.st_mode), t)]
+
+def _pkg_canon(p):
+    # A `.` or `..` component would stage or install somewhere else than the path says.
+    return p.startswith("/") and not any(c in (".", "..") for c in p.split("/"))
+
+def _pkg_ancestors(u):
+    out, d = ["/"], u.rpartition("/")[0]
+    while d:
+        out.append(d)
+        d = d.rpartition("/")[0]
+    return out
+
+def _pkg_modes(top, budget):
+    # The end state as it will be copied, not the mode events: setuid never folds, and a mode can come from the archive.
+    ww = su = 0
+    try: stack = [(top, os.lstat(top))]
+    except Exception: return 0, 0
+    while stack and budget[0] > 0:
+        p, st = stack.pop()
+        budget[0] -= 1
+        if stat.S_ISLNK(st.st_mode): continue
+        if st.st_mode & 0o002: ww += 1
+        if stat.S_ISREG(st.st_mode) and st.st_mode & 0o6000: su += 1
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                with os.scandir(p) as it:
+                    for e in it:
+                        try: stack.append((e.path, e.stat(follow_symlinks=False)))
+                        except Exception: pass
+            except Exception: pass
+    return ww, su
+
+_PKG_FILE_OPS = {"chmod", "chown", "chgrp", "chflags", "mv", "rm", "rmdir", "srm", "unlink", "ln", "cp", "ditto",
+                 "install", "mkdir", "touch", "xattr", "rsync", "SetFile"}
+_PKG_READ_SRC = {"cp", "ditto", "install", "rsync", "ln", "mv"}   # only the last operand lands in the payload
+_PKG_MODE_FIRST = {"chmod", "chown", "chgrp", "chflags"}       # the first operand is a mode or an owner
+_PKG_DROP_NOTE_RE = re.compile(r"^⚠ (?:writes outside what the user can write|run as root by a privileged helper)")
+_PKG_GUI_RE = re.compile(r"(?<![\w/'\"])gui/\d+(?=\s|$)")
+_PKG_USER_RE = re.compile(r"\$(loggedInUser|userDir|userCache|userTemp)")
+# A home path in any operand: as root, the postinstall would follow a link the user put there.
+_PKG_PER_USER_RE = re.compile(r"(?:^|[=:])(?:~|/Users/(?!Shared(?:/|$))[^/]+(?:/|$)|\$\{?(?:userDir|userCache|userTemp)\b)")
+# Matched on _pkg_abs paths lowercased: APFS folds case.
+_PKG_HOME_ANY_RE = re.compile(r"/users/(?!shared(?:/|$))[^/]+(?:/|$)")
+_PKG_OPEN_RE = re.compile(r"/(?:private/)?(?:tmp|var/tmp|var/folders)(?:/|$)|/users/shared(?:/|$)")
+_PKG_EVAL_RE = re.compile(r"(?:^|[\s;&|(`'\"])eval(?:[\s'\"]|$)")
+_PKG_ARGV_RE = re.compile(r"\$(?:[0-9@*]|\{[0-9@*])|\{\}")
+_PKG_EXEC_OPTS = {"-exec", "-execdir", "-ok", "-okdir"}
+_PKG_DEV_OPS = {"cp", "mv", "ln", "ditto", "install", "rsync"}
+_PKG_RUNNERS = _SHELLS | {"csh", "tcsh", "python", "python3", "perl", "ruby", "osascript", "node", "source", "."}
+
+def _pkg_unquoted(s, i):
+    # Whether s[i] is outside any quote: a gui/<uid> inside a quoted argument is data, not the domain token.
+    q, k = "", 0
+    while k < i:
+        ch = s[k]
+        if q == "'":
+            if ch == "'": q = ""
+        elif ch == "\\": k += 1
+        elif q:
+            if ch == q[-1]: q = ""
+        elif ch in "'\"": q = ch
+        elif ch == "$" and s[k + 1:k + 2] == "'": q, k = "$'", k + 1
+        k += 1
+    return not q
+
+def _pkg_temp(p):
+    return p.startswith(_WRITE_TEMP_DIRS) or p in ("/tmp", "/private/tmp")
+
+def _pkg_norm(p):
+    home = HOME.rstrip("/") if HOME else ""
+    return home + p[len("/Users/$loggedInUser"):] if home and p.startswith("/Users/$loggedInUser/") else p
+
+def _pkg_inroot(p, roots): return any(p == r or p.startswith(r + "/") for r in roots)
+
+def _pkg_abs(x):
+    # Each absolute path in an operand (whole, or after = or :) as the target resolves it, folded and not.
+    out = []
+    for m in re.finditer(r"(?:^|[=:])(/[^:]*)", x):
+        p = re.sub(r"/+", "/", m.group(1))
+        for q in {p, os.path.normpath(p)}:
+            out.append(re.sub(r"^/system/volumes/data(?=/|$)", "", q, flags=re.I) or "/")
+    return out
+
+def _pkg_per_user(x):
+    return bool(_PKG_PER_USER_RE.search(x)) or any(_PKG_HOME_ANY_RE.match(p.lower()) for p in _pkg_abs(x))
+
+def _pkg_open_path(x):
+    # A user can put a file there, or a folder on its way, before root reads or writes it.
+    return any(_PKG_OPEN_RE.match(p.lower()) or (p != "/" and _pkg_open_dir(p.rpartition("/")[0] or "/"))
+               for p in _pkg_abs(x))
+
+def _pkg_note_of(e, marks):
+    bits = ([inert_word(e[3])] if e[3] else []) + [n for n in [e[4] if len(e) > 4 else ""]
+                                                    if n and not _PKG_DROP_NOTE_RE.match(n)]
+    return ("# " + " ".join(marks) + ((" — " + " — ".join(bits)) if bits else "")) if (marks or bits) else None
+
+def _pkg_comment(c):
+    c = comment_cmd(c)
+    return "# " + (inert_word(c) if "\n" in c else c)
+
+def _pkg_fileop_skip(st, cwd, roots):
+    # The reason a lone file operation is left out (it touches only the payload or temp folders), else "".
+    bases = [jp.rsplit("/", 1)[-1] for jp, _, _ in st if jp]
+    fileop = bool(bases) and all(b in _PKG_FILE_OPS for b in bases)
+    if fileop and len(st) == 1:
+        jp, ja, _rd = st[0]; b = bases[0]
+        ops = [a for a in ja[1:] if not a.startswith("-")]
+        if b in _PKG_MODE_FIRST: ops = ops[1:]
+        if b == "xattr": ops = [a for a in ops if a.startswith("/")]
+        res = [_pkg_norm(a) if a.startswith("/") else (_pkg_norm(cwd.rstrip("/") + "/" + a) if cwd else "") for a in ops]
+        if res and b in ("mv", "cp", "ditto", "rsync", "ln", "install") and _pkg_temp(res[-1]):
+            return "moves into rollback or temp folders"
+        if b == "ln" and any(not a.startswith("/") for a in ops) and cwd and _pkg_inroot(cwd, roots):
+            return "relative links inside the payload"
+        chk = res[-1:] if b in _PKG_READ_SRC else res
+        chk = [x for x in chk if not _pkg_temp(x)]
+        if chk and all(x and _pkg_inroot(x, roots) for x in chk):
+            return "file operations inside the payload"
+    return ""
+
+def _pkg_argv_run(toks, depth=0):
+    # A shell -c script, an xargs utility or a find -exec command fed the names found or read: chosen at install.
+    if depth > 8: return True
+    toks = list(toks)
+    for i, t in enumerate(toks):
+        if isinstance(t, _Op): continue
+        b = t.rsplit("/", 1)[-1]
+        if t in _PKG_EXEC_OPTS and i + 1 < len(toks) and "{}" in toks[i + 1]: return True
+        if b == "xargs":
+            for u in toks[i + 1:]:
+                if u in _SEP_OPS: break
+                if u.rsplit("/", 1)[-1] in _PKG_RUNNERS - {"source", "."}: return True
+        if b in _SHELLS:
+            k = shell_c_index(toks[i:])
+            if k > 0 and i + k + 1 < len(toks):
+                s = toks[i + k + 1]
+                if _PKG_ARGV_RE.search(s) or _pkg_argv_run(shell_tokens(s), depth + 1): return True
+    return False
+
+def _pkg_danger(st, c):
+    # Unmarked upstream, yet not for root unread: what runs is decided at install, or it destroys what it names.
+    if _PKG_EVAL_RE.search(c) or _pkg_argv_run(shell_tokens(c)): return "⚠ command word built at run time"
+    for jp, ja, _rd in st:
+        if not jp: continue
+        if jp == "?" or "{}" in jp or any(ch in x for x in (jp, ja[0] if ja else "") for ch in "$`"):
+            return "⚠ command word built at run time"
+        b = jp.rsplit("/", 1)[-1]
+        ops = [a for a in ja[1:] if not a.startswith("-")]
+        if b in _PKG_DEV_OPS and any(a.startswith("/dev/") for a in ops): return "⚠ overwrites with a device"
+        if (b == "tee" and any(not a.startswith("/dev/") for a in ops)
+                and not any(a == "--append" or (a.startswith("-") and not a.startswith("--") and "a" in a) for a in ja[1:])):
+            return "⚠ truncates the file it writes"
+        if b == "sysadminctl" and any(a.lower() == "-deleteuser" for a in ja[1:]): return "⚠ deletes a user"
+    return ""
+
+def _pkg_bare_rel(b, ja):
+    # A bare script or plist name is a file in the cwd (`sh setup.sh`, `PlistBuddy -c … cfg.plist`).
+    ops, skip = [], False
+    for a in ja[1:]:
+        if skip: skip = False; continue
+        if b in _PKG_RUNNERS and a in ("-c", "-e", "-m"): return False
+        if b == "PlistBuddy" and a == "-c": skip = True; continue
+        if not a.startswith("-"): ops.append(a)
+    if b in _PKG_RUNNERS: ops = ops[:1]
+    elif b == "PlistBuddy": ops = ops[-1:]
+    else: return False
+    return any(not a.startswith(("/", "~", "$")) for a in ops)
+
+def _pkg_relative(st, nt):
+    if "run from " in (nt or ""): return True
+    for jp, ja, _rd in st:
+        b = jp.rsplit("/", 1)[-1]
+        if b in ("cd", "pushd"):     # what follows resolves against it
+            return any(not a.startswith(("/", "~", "$", "-")) for a in ja[1:])
+        if ja and (has_relative_path(ja) or _pkg_bare_rel(b, ja)): return True
+    return False
+
+def _pkg_open_dir(d):
+    # Any user can create a folder there: the cd may land in theirs, not the payload's.
+    if _PKG_OPEN_RE.match(d.lower()): return True
+    for x in _pkg_ancestors(d) + [d]:
+        try:
+            if os.stat(x).st_mode & 0o002: return True
+        except Exception: pass
+    return False
+
+def _pkg_cmd_verdict(e, roots, bundle, by_pid):
+    # None (nothing), ("skip", reason), ("commented", lines) or ("active", lines) for one captured command.
+    c = e[0]
+    if not c: return None
+    if c.startswith("#"):
+        return "commented", [_pkg_comment(c)]
+    destr, net = bool(e[1]), bool(e[2])
+    persist = len(e) > 8 and bool(e[8])
+    secret = len(e) > 9 and bool(e[9])
+    nt = e[4] if len(e) > 4 else ""
+    cwd = (e[10] if len(e) > 10 else "") or ""
+    scoped = c.startswith("sudo ") or "writes outside what the user can write" in (nt or "")
+    marks = ((["⚠ destructive"] if destr else []) + (["⚠ network"] if net else []) + (["⚠ persistence"] if persist else [])
+             + (["⚠ secret"] if secret else []) + (["⚠ system scope"] if scoped else []))
+    try: st = [(str(jp), [str(a) for a in ja], [(str(o), str(t)) for o, t in rd])
+               for jp, ja, rd in _stages(shell_tokens(c))]
+    except Exception: st = []
+    if secret:
+        # The line itself stays out: a pkg is readable by anyone who has it.
+        return "commented", ["# ⚠ secret: a command using %s is not copied into this draft (it is in the report)"
+                             % inert_word(st[0][0].rsplit("/", 1)[-1] if st and st[0][0] else "a tool"),
+                             "# a pkg is readable by anyone who has it: pass this via a Jamf script parameter"]
+    toks = [_pkg_norm(x) for jp, ja, rd in st for x in [jp] + ja[1:] + [t for _, t in rd] if x]
+    absp = [x for x in toks if x.startswith("/")]
+    if not marks and is_query(c, None, True): return "skip", "read-only commands"
+    if bundle and (any(x == bundle or x.startswith(bundle + "/") for x in toks) or bundle in c):
+        return "skip", "commands on the installer itself"
+    # mktemp only makes the installer a scratch folder: nothing to replay.
+    if st and all(jp.rsplit("/", 1)[-1] == "mktemp" for jp, _, _ in st):
+        return "skip", "installer internals in temp folders"
+    if any(_pkg_temp(jp) for jp, _, _ in st) or (absp and all(_pkg_temp(x) for x in absp)):
+        return "skip", "installer internals in temp folders"
+    why = _pkg_fileop_skip(st, cwd, roots)
+    if why: return "skip", why
+    danger = _pkg_danger(st, c)
+    if destr or net or danger:
+        _h = _pkg_note_of(e, marks + ([danger] if danger else []))
+        return "commented", ([_h] if _h else []) + [_pkg_comment(c)]
+    words = [x for jp, ja, rd in st for x in [jp] + ja[1:] + [t for _, t in rd] if x]
+    if any(_pkg_per_user(x) for x in words):
+        _h = _pkg_note_of(e, marks)
+        return "commented", ([_h] if _h else []) + ["# per-user path: as root it would follow a link the user put there", _pkg_comment(c)]
+    ws = by_pid.get(e[6]) if len(e) > 6 and e[6] is not None else None
+    hit = {next((r for r in roots if w == r or w.startswith(r + "/")), None) for w in ws} if ws else set()
+    if len(hit) == 1 and None not in hit:
+        return "commented", ["# covered by payload %s — or run it here instead of shipping the root (the tool picks the path on the target)"
+                             % inert_word(hit.pop()), _pkg_comment(c)]
+    # Payload paths included: a user can pre-create the folder the installer then fills.
+    if any(_pkg_open_path(x) for x in words):
+        _h = _pkg_note_of(e, marks)
+        return "commented", ([_h] if _h else []) + ["# a path any user can write: as root it would use what a user put there", _pkg_comment(c)]
+    # Relative operands need the captured cwd: only a payload folder is there, as shipped, on every target.
+    rel = _pkg_relative(st, nt)
+    _why = ("" if not rel else "was not captured" if not cwd
+            else "is not in the pkg" if not _pkg_inroot(cwd, roots) or _PKG_HOME_RE.match(cwd + "/")
+            else "is one any user can create" if _pkg_open_dir(cwd) else "")
+    if _why:
+        _h = _pkg_note_of(e, marks)
+        return "commented", ([_h] if _h else []) + ["# relative paths: the folder they resolve against " + _why, _pkg_comment(c)]
+    line = re.sub(r"^sudo\s+(?!-)", "", c)
+    if persist and "launchctl" in line and "/LaunchAgents/" in line:
+        line = _PKG_GUI_RE.sub(lambda m: 'gui/$(id -u "$loggedInUser")' if _pkg_unquoted(line, m.start()) else m.group(0), line)
+    if rel: line = "cd %s && %s" % (shq(cwd), line)
+    if line.strip() == "CULPRIT_POSTINSTALL": line = "# " + line
+    _h = _pkg_note_of(e, marks)
+    return "active", ([_h] if _h else []) + [("\0" if _PKG_USER_RE.search(line) else "") + line]
+
+def _pkg_cmds(entries, writes, files, roots, bundle):
+    # Captured commands for the postinstall, in captured order: (lines, active, commented, left_out_by_reason).
+    by_pid = {}
+    for f in files:
+        v = writes.get(f)
+        if v and len(v) > 5 and v[5] is not None: by_pid.setdefault(v[5], []).append(f)
+    out, left, active, commented = [], collections.OrderedDict(), 0, 0
+    for e in entries:
+        v = _pkg_cmd_verdict(e, roots, bundle, by_pid)
+        if v is None: continue
+        kind, what = v
+        if kind == "skip": left[what] = left.get(what, 0) + 1
+        else:
+            out += what
+            if kind == "active": active += 1
+            else: commented += 1
+    return out, active, commented, left
+
+def _pkg_collect(writes, bundle):
+    units, files, left, odd = {}, [], 0, 0
+    for p in sorted(k for k in writes if not k.startswith("\0")):
+        cls, root = writes[p][1], writes[p][2].rstrip("/")
+        q = p[:-len(_PKG_FORK)] if p.endswith(_PKG_FORK) else p     # a resource fork travels with its file
+        if not _pkg_canon(q) or (root and not _pkg_canon(root)):
+            odd += 1
+            continue
+        if q.startswith(_WRITE_TEMP_DIRS) or (bundle and q.startswith(bundle + "/")):
+            left += 1
+            continue
+        files.append(q)
+        # Preferences and Cookies are summarised as the whole folder: never one unit. A home's own data folder can
+        # hold the user's files from before: only what was written travels.
+        if (cls in ("new", "own", "bundle") and root and not root.endswith(("/Library/Preferences", "/Library/Cookies"))
+                and not (cls == "own" and _PKG_HOME_RE.match(root + "/"))):
+            units[root] = cls
+        else:
+            units.setdefault(q, "file")
+    return units, files, left, odd
+
+def _pkg_split(units):
+    kept = {}
+    for u in sorted(units):           # an ancestor sorts first, so a nested unit finds it
+        d = u.rpartition("/")[0]
+        while d and d not in kept: d = d.rpartition("/")[0]
+        if not d: kept[u] = units[u]
+    pay, home, prefs, old = [], [], [], []
+    for u, k in kept.items():
+        m = _PKG_HOME_RE.match(u)
+        if k == "bundle": old.append((u, u[m.end():] if m else ""))
+        elif m and k == "file" and _PKG_PREFS_RE.fullmatch(u[m.end():]): prefs.append((u, u[m.end():]))
+        elif m: home.append((u, u[m.end():]))
+        else: pay.append(u)
+    dash = [x for x in prefs if x[1].rsplit("/", 1)[-1].startswith("-")]
+    prefs = [x for x in prefs if x not in dash]
+    return kept, pay, home, prefs, old, dash
+
+def _pkg_header_lines(label, t0, t_stop):
+    return ["#!/bin/zsh -f",
+            "# Culprit pkg draft (experimental) for %s, captured %s to %s." % (inert_word(label), _pkg_utc(t0), _pkg_utc(t_stop)),
+            "# Review every line, then run it as root on the Mac of the capture: sudo zsh -f <this file>",
+            "# It copies what the installer left on this Mac into a staging folder and builds a .pkg from it.",
+            "# Writes only under $STAGE (kept: the .pkg in $STAGE/out, the per-user copies in $STAGE/scripts/user); the captured commands run only in the postinstall, at install.",
+            "#",
+            "# Limits:",
+            "#   A path the installer chose from what it found (another app's plugin folder) depends on this Mac:",
+            "#     on a clean Mac the new folder is wider, on a fuller one narrower.",
+            "#   Checks for running apps are not reproduced: use a Jamf policy condition or a preinstall pgrep.",
+            "#   First-launch work is not in the pkg: capture the app's first launch on this Mac to see it.",
+            "#   Files Apple's daemons wrote for the app (cfprefsd, installd) are not attributed: see the review",
+            "#     list at the end.",
+            "#   The pkg ships the choices made on this Mac: components, licence accepted, serial entered.",
+            "#   End state only: a deleted file is gone, a moved file is copied from its new name.",
+            "#   The postinstall assumes the target volume is /. No uninstall is modelled.",
+            "", "set -eu",
+            '[ "$(/usr/bin/id -u)" = 0 ] || { echo "run it as root: sudo zsh -f $0" >&2; exit 1; }', ""]
+
+def _pkg_vars_lines(bundle, files, old):
+    L = []
+    info = _pkg_info(bundle) if bundle else {}
+    bid, ver = info.get("CFBundleIdentifier"), info.get("CFBundleShortVersionString")
+    bid = bid if isinstance(bid, str) else ""
+    ver = ver if isinstance(ver, str) else ""
+    plist = inert_word((bundle or "the installer") + "/Contents/Info.plist")
+    warn = []
+    if bid: L.append("PKG_ID=%s   # the installer's bundle id + .pkg; your own reverse-DNS is better" % shq(bid + ".pkg"))
+    else:
+        L.append("PKG_ID=''   # ⚠ no CFBundleIdentifier in %s: set it by hand" % plist)
+        warn.append("PKG_ID")
+    if ver: L.append("VERSION=%s   # the installer's CFBundleShortVersionString" % shq(ver))
+    else:
+        L.append("VERSION=''   # ⚠ no CFBundleShortVersionString in %s: set it by hand" % plist)
+        warn.append("VERSION")
+    app = next((m.group(1) for m in (_PKG_APP_RE.match(f) for f in files
+                                     if not any(f.startswith(o + "/") for o, _ in old)) if m), "")
+    L.append("# VERSION=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - %s)   # the app's own instead"
+             % (shq(app + "/Contents/Info.plist") if app else "<the app>/Contents/Info.plist"))
+    L.append('[ -n "$PKG_ID" ] && [ -n "$VERSION" ] || { echo "set PKG_ID and VERSION first" >&2; exit 1; }')
+    L.append("# The pkg's file name keeps file-name characters only: a / in VERSION would write it elsewhere.")
+    L.append('_ver=$(setopt extendedglob; _v=${VERSION//[^A-Za-z0-9._-]##/-}; _v=${${_v##[-.]##}%%[-.]##}; print -rn -- "${_v:-app}")')
+    L.append("")
+    return L, warn
+
+def _pkg_sweep_lines(t0):
+    return ["# Review only, never shipped: files born since the capture started where Apple's daemons write for",
+            "# an app. Copy into the payload by hand what belongs to it.",
+            'echo "review, born since the capture started (not in the pkg):"',
+            "/usr/bin/find /Library/LaunchDaemons /Library/LaunchAgents /Library/Preferences "
+            "/Library/PrivilegedHelperTools /usr/local%s -newerBt '%s' -print 2>/dev/null || true"
+            % ((" " + shq(HOME + "/Library/Preferences")) if HOME else "", _pkg_utc(math.floor(t0)))]
+
+def _pkg_guard_lines(src, t_stop):
+    if not src: return []
+    return ["# Every source still there, and unchanged since the capture stopped (the app not launched since).",
+            "_src=("] + ["  " + shq(u) for u in src] + [")",
+            'for _s in "${_src[@]}"; do [ -e "$_s" ] || [ -h "$_s" ] || { echo "gone since the capture: $_s" >&2; exit 1; }; done',
+            # ditto follows a link, and -newerct misses a folder above swapped for one.
+            'for _s in "${_src[@]}"; do [ "${_s:A}" = "$_s" ] || { echo "a link on the way since the capture: $_s" >&2; exit 1; }; done',
+            "_changed=$(/usr/bin/find \"${_src[@]}\" -newerct '%s' -print -quit) || "
+            '{ echo "could not check the sources for changes" >&2; exit 1; }' % _pkg_utc(math.ceil(t_stop)),
+            '[ -z "$_changed" ] || { echo "changed since the capture stopped: $_changed (if nothing launched the app, delete this check)" >&2; exit 1; }',
+            ""]
+
+def _pkg_payload_lines(pay, anc):
+    L = []
+    if pay:
+        L.append("# Payload. Each folder above a root mirrors this Mac's owner and mode.")
+        for d in anc: L += _pkg_anc(d)
+        budget = [_PKG_SCAN_MAX]
+        for u in pay:
+            ww, su = _pkg_modes(u, budget)
+            if ww: L.append("# ⚠ world-writable in payload: %d under %s" % (ww, inert_word(u)))
+            if su: L.append("# ⚠ setuid or setgid in payload: %d under %s" % (su, inert_word(u)))
+            L.append("/usr/bin/ditto --noqtn %s %s" % (shq(u), _pkg_at("$STAGE/root", u)))
+        if budget[0] <= 0: L.append("# ⚠ modes counted over the first %d entries only" % _PKG_SCAN_MAX)
+        L.append("")
+    return L
+
+def _pkg_old_lines(old, anc):
+    L = []
+    for u, rel in old:
+        if not rel:
+            for d in sorted(_pkg_ancestors(u)):
+                if d not in anc: L += ["# " + x for x in _pkg_anc(d) if not x.startswith("#")]
+        L.append("# ⚠ existed before the capture: shipping it ships this whole bundle")
+        L += ["# /usr/bin/ditto --noqtn %s %s" % (shq(u), _pkg_at("$STAGE/scripts/user", "/" + rel) if rel
+                                                  else _pkg_at("$STAGE/root", u)), ""]
+    return L
+
+def _pkg_notes_lines(files, left, odd):
+    L = []
+    if left: L += ["# left out: %d file%s in temp folders or inside the installer" % (left, "" if left == 1 else "s"), ""]
+    if odd: L += ["# left out: %d path%s not absolute or with a . or .. component" % (odd, "" if odd == 1 else "s"), ""]
+    lic = [f for f in files if _PKG_LICENCE_RE.search(f.rsplit("/", 1)[-1])]
+    for f in lic[:_SUMMARY_CAP]:
+        L.append("# ⚠ name looks like a licence: %s (the pkg ships what was entered on this Mac)" % inert_word(f))
+    if len(lic) > _SUMMARY_CAP: L.append("# … and %d more" % (len(lic) - _SUMMARY_CAP))
+    if lic: L.append("")
+    return L
+
+def _pkg_user_lines(home, prefs):
+    L, post, owners, made = [], [], collections.OrderedDict(), set()
+    if home or prefs:
+        L += ["# Per-user files: never in the payload. They travel in the scripts folder; the postinstall copies",
+              "# them into the console user's home."]
+        for u, rel in home + prefs:
+            par = rel.rsplit("/", 1)[0] if "/" in rel else ""
+            if par in made: par = ""
+            made.add(par)
+            if par: L.append("/bin/mkdir -p " + _pkg_at("$STAGE/scripts/user", "/" + par))
+            L.append("/usr/bin/ditto --noqtn %s %s" % (shq(u), _pkg_at("$STAGE/scripts/user", "/" + rel)))
+            owners.setdefault(_PKG_HOME_RE.match(u).group(0)[7:-1], []).append(_pkg_at("$STAGE/scripts/user", "/" + rel))
+            if (u, rel) in prefs:
+                # defaults import, not a copy: the preferences cache stays consistent.
+                post.append("    /usr/bin/sudo -u \"$loggedInUser\" /usr/bin/defaults import %s - < %s"
+                            % (shq(rel.rsplit("/", 1)[-1][:-6]), _pkg_at("$_here/user", "/" + rel)))
+                continue
+            if par: post.append("    /usr/bin/sudo -u \"$loggedInUser\" /bin/mkdir -p " + _pkg_at("/Users/$loggedInUser", "/" + par))
+            post.append("    _to_user %s %s" % (_pkg_at("$_here/user", "/" + rel), _pkg_at("/Users/$loggedInUser", "/" + rel)))
+        L.append("")
+    return L, post, owners
+
+def _pkg_owner_lines(dash, owners, pay):
+    L = []
+    for u, _r in dash:
+        L += ["# ⚠ left out: %s — defaults would read its domain as an option" % inert_word(u), ""]
+    for who, dsts in owners.items():
+        L += ["# A per-user file owned by another account would ship that account's file.",
+              "_uid=$(/usr/bin/find %s ! -user %s -print -quit) || { echo \"could not check the staged owners\" >&2; exit 1; }"
+              % (" ".join(dsts), shq(who)),
+              '[ -z "$_uid" ] || { echo %s"$_uid" >&2; exit 1; }' % shq("not owned by %s: " % who), ""]
+    if pay:
+        L += ["# A file owned by a user account would land with that uid on every Mac.",
+              '_uid=$(/usr/bin/find "$STAGE/root" -uid +500 -print -quit) || { echo "could not check the staged owners" >&2; exit 1; }',
+              '[ -z "$_uid" ] || { echo "owned by a user account (uid over 500): $_uid" >&2; exit 1; }', ""]
+    return L
+
+def _pkg_postinstall_lines(post, cmds, cleft):
+    L = []
+    needs = any(x.startswith("\0") for x in cmds)
+    L += ["# Postinstall: runs at install on each target Mac, not now.",
+          "/bin/cat > \"$STAGE/scripts/postinstall\" <<'CULPRIT_POSTINSTALL'", "#!/bin/zsh -f",
+          "# Runs as root once the payload is in place."]
+    if post or needs:
+        L += ['_here="${0:A:h}"', _MDM_RESOLVERS[0]]
+    if any(" _to_user " in x for x in post):
+        # The user extracts, never root: a link in the home must not point a root write anywhere.
+        L += ['_to_user() {', '  local _to="$2"; [ -d "$1" ] || _to="${2:h}"',
+              '  /usr/bin/ditto -c --noqtn "$1" - | /usr/bin/sudo -u "$loggedInUser" /usr/bin/ditto -x --noqtn - "$_to" \\',
+              '    && /usr/bin/sudo -u "$loggedInUser" /usr/bin/chgrp -R staff "$2"', '}']
+    if post:
+        L += ['case "$loggedInUser" in', '  ""|root|loginwindow|_mbsetupuser)',
+              '    echo "no console user: per-user files skipped (future users are not covered: Outset or a Jamf once-per-user policy)" ;;',
+              "  *)"] + post + ["    ;;", "esac"]
+    if needs:
+        _used = "\n".join(cmds)
+        L += ['_user_ok() { case "$loggedInUser" in ""|root|loginwindow|_mbsetupuser) return 1;; esac; }']
+        L += [_l for _l in _MDM_RESOLVERS[1:] if "$" + _l.split("=", 1)[0] in _used]
+    if cmds: L.append("# The captured commands, in captured order (the report's COMMANDS IN ORDER, shaped for a root postinstall).")
+    for x in cmds:
+        if x.startswith("\0"): L += ["if _user_ok; then", "  " + x[1:], "fi"]
+        else: L.append(x)
+    for why, cnt in cleft.items(): L.append("# left out: %d %s" % (cnt, why))
+    L += ["exit 0", "CULPRIT_POSTINSTALL", '/bin/chmod 0755 "$STAGE/scripts/postinstall"', ""]
+    return L
+
+def _pkg_build_lines(pay, old, pkg, fname):
+    L = ["# ditto --noqtn keeps an existing quarantine on a plain copy: a fleet must not inherit this Mac's download quarantine.",
+         '/usr/bin/xattr -dr -s com.apple.quarantine "$STAGE/root" "$STAGE/scripts" 2>/dev/null || true',
+         "# Build the .pkg into $STAGE/out."]
+    if pay or old:
+        # Not relocatable: an .app the user moved would be "upgraded" where it now is.
+        L += ['/usr/bin/pkgbuild --analyze --root "$STAGE/root" "$STAGE/component.plist"',
+              "_i=0",
+              # --analyze may leave the key out (macOS 27): Add where Set finds nothing.
+              'while /usr/libexec/PlistBuddy -c "Print :$_i" "$STAGE/component.plist" >/dev/null 2>&1; do',
+              '  /usr/libexec/PlistBuddy -c "Set :$_i:BundleIsRelocatable false" "$STAGE/component.plist" >/dev/null 2>&1 \\',
+              '    || /usr/libexec/PlistBuddy -c "Add :$_i:BundleIsRelocatable bool false" "$STAGE/component.plist"',
+              '  _i=$((_i + 1))',
+              'done',
+              "if /usr/bin/plutil -convert xml1 -o - \"$STAGE/component.plist\" | /usr/bin/grep -A1 BundleIsRelocatable | /usr/bin/grep -q '<true/>'; then",
+              '  echo "BundleIsRelocatable is still true in $STAGE/component.plist" >&2; exit 1',
+              "fi",
+              "# --ownership preserve: the owners copied above, not root:wheel on every file.",
+              '/usr/bin/pkgbuild --root "$STAGE/root" --scripts "$STAGE/scripts" --component-plist "$STAGE/component.plist" '
+              '--identifier "$PKG_ID" --version "$VERSION" --install-location / --ownership preserve ' + pkg]
+    else:
+        L.append('/usr/bin/pkgbuild --nopayload --scripts "$STAGE/scripts" --identifier "$PKG_ID" --version "$VERSION" ' + pkg)
+    L += ['echo "built: %s"' % pkg[1:-1],
+          "# Signing is yours (a signed distribution pkg is needed for PreStage):",
+          "#   /usr/bin/productbuild --package %s \"$STAGE/out/%s-$_ver-dist.pkg\"" % (pkg, fname),
+          "#   /usr/bin/productsign --sign \"Developer ID Installer: …\" \"$STAGE/out/%s-$_ver-dist.pkg\" \"$STAGE/out/%s-$_ver-signed.pkg\"" % (fname, fname),
+          "#   /usr/sbin/pkgutil --check-signature \"$STAGE/out/%s-$_ver-signed.pkg\"" % fname, ""]
+    return L
+
+def _pkg_draft_lines(entries, writes, t0, t_stop):
+    tgt = targets[0] if targets else {}
+    bundle = (tgt.get("bundle") or "").rstrip("/")
+    label = tgt.get("label") or "app"
+    units, files, left, odd = _pkg_collect(writes, bundle)
+    kept, pay, home, prefs, old, dash = _pkg_split(units)
+    fname = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-.") or "app"
+    pkg = '"$STAGE/out/%s-$_ver.pkg"' % fname
+    L = _pkg_header_lines(label, t0, t_stop)
+    _vl, warn = _pkg_vars_lines(bundle, files, old)
+    L += _vl
+    sweep = _pkg_sweep_lines(t0)
+    cmds, n_act, n_com, cleft = _pkg_cmds(entries, writes, files, pay + [u for u, _ in home + prefs + dash], bundle)
+    if not kept and not (n_act or n_com):
+        L += ["# Nothing the installer wrote can go into a pkg (only temp files, or none): no pkgbuild line.", ""]
+        return L + sweep + ["exit 0"], 0, 0, left + odd, warn
+    src = pay + [u for u, _ in home + prefs]
+    L += _pkg_guard_lines(src, t_stop)
+    L += ["# Staging: nothing outside $STAGE is written.",
+          "STAGE=$(/usr/bin/mktemp -d /private/tmp/culprit-pkg.XXXXXX)",
+          '/bin/mkdir "$STAGE/root" "$STAGE/scripts" "$STAGE/out"', 'echo "staging in $STAGE"', ""]
+    anc = sorted(set(a for u in pay for a in _pkg_ancestors(u)))
+    L += _pkg_payload_lines(pay, anc)
+    L += _pkg_old_lines(old, anc)
+    L += _pkg_notes_lines(files, left, odd)
+    _ul, post, owners = _pkg_user_lines(home, prefs)
+    L += _ul
+    L += _pkg_owner_lines(dash, owners, pay)
+    L += _pkg_postinstall_lines(post, cmds, cleft)
+    L += _pkg_build_lines(pay, old, pkg, fname)
+    return L + sweep + ["exit 0"], len(pay), n_act, left + odd + len(dash) + len(old) + n_com + sum(cleft.values()), warn
+
+def _pkg_write(path, data):
+    # The --report-file sink's rules: no link followed, a file not ours refused, written whole or not at all.
+    dfd = _safe_dir_fd(os.path.dirname(path) or ".")
+    if dfd is None: return False
+    name, tmp, fd = os.path.basename(path), None, None
+    try:
+        if not _rep_out_target_ok(dfd, path): return False
+        tmp = "." + name + "." + os.urandom(6).hex() + ".part"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1): return False
+        while data:
+            n = os.write(fd, data)
+            if n <= 0: return False
+            data = data[n:]
+        os.fsync(fd)
+        os.close(fd); fd = None
+        if not _rep_out_target_ok(dfd, path): return False
+        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd); tmp = None
+        try: os.fsync(dfd)
+        except Exception: pass
+        return True
+    except Exception:
+        return False
+    finally:
+        if fd is not None:
+            try: os.close(fd)
+            except Exception: pass
+        if tmp is not None:
+            try: os.unlink(tmp, dir_fd=dfd)
+            except Exception: pass
+        os.close(dfd)
+
+def _pkg_draft_report(entries, writes, recovered):
+    # Written once, at stop: what a reboot cut short joins the live capture.
+    global _pkg_rec
+    if not PKG_DRAFT: return []
+    if recovered:
+        _t = _acc_t0 or min((e[5] for e in entries if len(e) > 5 and e[5]), default=None)
+        _pkg_rec = (list(entries), dict(writes), _t)
+        return []
+    t0 = _T0
+    if _pkg_rec:
+        entries = _pkg_rec[0] + list(entries)
+        _w = dict(_pkg_rec[1]); _w.update(writes); writes = _w
+        if _pkg_rec[2]: t0 = min(t0, _pkg_rec[2])
+    lines, n, m, k, warn = _pkg_draft_lines(entries, writes, t0, time.time())
+    if not _pkg_write(PKG_DRAFT, ("\n".join(lines) + "\n").encode("utf-8", "surrogateescape")):
+        sys.stderr.write("culprit: could not write the pkg draft to %s — a link, not owned by this run, or unwritable\n"
+                         % _inert(PKG_DRAFT))
+        return ["# ⚠ pkg draft NOT written to %s: a link, not owned by this run, or unwritable" % inert_word(PKG_DRAFT)]
+    _r = ["# pkg draft written to %s — %d payload roots, %d postinstall lines, %d left out" % (inert_word(PKG_DRAFT), n, m, k)]
+    if warn: _r.append("# ⚠ pkg draft: %s not in the installer's Info.plist, set it by hand" % " and ".join(warn))
+    return _r
 
 def _tcc_lines_for(tcc):
     if not tcc: return []
@@ -3652,86 +4635,87 @@ def _tcc_lines_for(tcc):
                            % (_svc, _id, _right, _reason, _utype, _via, _app_suffix(_tlbl)))
     return _lines
 
-def _render_lines(entries, recovered, ends=None, tcc=None, btm=None):
-    # `tcc`/`btm` default to the live globals; a recovery passes what _read_report_file rebuilt.
-    tcc = rep_tcc if tcc is None else tcc
-    btm = rep_btm if btm is None else btm
-    entries = _drop_subsumed(entries)
-    # Marks on the entry: destructive, network, persistence, secret. Anything carrying one survives.
-    if MARKS_ONLY:
-        entries = [e for e in entries if (len(e) > 1 and e[1]) or (len(e) > 2 and e[2])
-                   or (len(e) > 8 and e[8]) or (len(e) > 9 and e[9])]
+# The header lists are a summary; what they cut is marked in the command list below.
+_SUMMARY_CAP = 25
+
+def _render_stable(entries, recovered, _persist_lines, _tcc_lines, _writes_lines):
+    # A recovery is a truncated capture: the run was killed before it could render.
+    global _stable_emitted, _stable_hdr
     rout = rep_out
-    # Computed once for STABLE and the full report: a privacy grant and what survives a reboot are state, not a
-    # step whose wording drifts.
-    _persist_lines = _persist_rollup_lines(entries, btm)
-    _tcc_lines = _tcc_lines_for(tcc)
-    if STABLE:
-        # A recovery is a truncated capture: the run was killed before it could render.
-        global _stable_emitted, _stable_hdr
-        if recovered:
-            rout("# culprit: WARNING: recovered from an interrupted run — this capture is PARTIAL")
-        if MDM and not _stable_hdr:
-            _stable_hdr = True
-            for _l in _MDM_HEADER: rout(_l)
-        _fresh = sorted(set(_stable_form(e[0]) for e in entries) - _stable_emitted)
-        _stable_emitted |= set(_fresh)
-        for _c in _fresh: rout(_c)
-        # Persistence and TCC sections are never stripped: a stable fleet audit diffs them for drift.
-        for _l in _persist_lines: rout(_l)
-        for _l in _tcc_lines: rout(_l)
-        # A capture that saw nothing must not look like a dead parser; the line opens with `#`, so the contract holds.
-        if not _fresh and not _stable_emitted and not _persist_lines and not _tcc_lines:
-            rout("# (nothing captured)")
-        return
-    _tag = " (recovered from an interrupted run — e.g. a reboot)" if recovered else ""
-    # A repeat kept for order is not another distinct command.
-    _nd = len(set(e[0] for e in entries))
-    rout("# ===== Culprit report%s — %d distinct command%s =====" %
-         (_tag, _nd, "" if _nd == 1 else "s"))
+    if recovered:
+        rout("# culprit: WARNING: recovered from an interrupted run — this capture is PARTIAL")
+    if MDM and not _stable_hdr:
+        _stable_hdr = True
+        for _l in _MDM_HEADER: rout(_l)
+    _fresh = sorted(set(_stable_form(e[0]) for e in entries) - _stable_emitted)
+    _stable_emitted |= set(_fresh)
+    for _c in _fresh: rout(_c)
+    # Persistence and TCC sections are never stripped: a stable fleet audit diffs them for drift.
+    for _l in _persist_lines: rout(_l)
+    for _l in _tcc_lines: rout(_l)
+    for _l in _writes_lines: rout(_l)
+    # A capture that saw nothing must not look like a dead parser; the line opens with `#`, so the contract holds.
+    if not _fresh and not _stable_emitted and not _persist_lines and not _tcc_lines and not _writes_lines:
+        rout("# (nothing captured)")
+
+def _render_marks_header(entries):
+    # Returns, per command the header cut, the marks its line in the command list must carry.
+    rout = rep_out
+    _cut = {}
     for _title, _idx in (("⚠ destructive", 1), ("⚠ network", 2),
                          ("⚠ persistence", 8), ("⚠ secret", 9)):
         _hits = list(dict.fromkeys(e[0] for e in entries if len(e) > _idx and e[_idx]))
         if _hits:
             rout("# %s (%d):" % (_title, len(_hits)))
-            for c in _hits: rout("#   %s" % comment_cmd(c))
-    for _l in _persist_lines: rout(_l)
-    for _l in _tcc_lines: rout(_l)
-    if entries:
-        rout("")
-        rout("# " + "=" * 76)
-        rout("# ===== COMMANDS IN ORDER: review, keep only what to replay; never run it whole =====")
-        rout("# " + "=" * 76)
-        # In interactive zsh `#` starts a comment only with this option (off by default on macOS); bash and sh read
-        # the line as a failing command, absorbed by `|| true`.
-        rout("setopt interactivecomments 2>/dev/null || true")
-        # --mdm rewrites user paths into variables; the script is runnable only if it defines them first.
-        if MDM:
-            for _l in _mdm_script_header([e[0] for e in entries]): rout(_l)
-        # Comments ABOVE each command carry what the live stream prints under a line: the actor when it is a tool the
-        # app ran (`via lsregister`), and the notes that decide whether the line can be replayed.
-        _gp = _gaps(entries, ends or {})
-        if any(g >= _SLEEP_MIN for g in _gp):
-            rout("# NOTE: a `sleep` line is time nothing was RUNNING — measured from the end of the")
-            rout("#   command above it to the start of the next, so a slow command's own execution")
-            rout("#   is not counted twice. What is left is the app waiting for an effect, or you")
-            rout("#   at the keyboard. Keep them: waiting too long is safe, replaying too fast is not.")
-        for _e, _gap in zip(entries, _gp):
-            c, v, nt = _e[0], _e[3], (_e[4] if len(_e) > 4 else "")
-            if _gap >= _SLEEP_MIN:
-                # Own line above, like the live stream: a `#` after a command shares its line with it.
-                if _gap > _SLEEP_MAX: rout("# observed %ds, capped" % int(_gap))
-                rout("sleep %s" % sleep_arg(_gap))
-            _bits = ([("via %s" % inert_word(v))] if v else []) + ([nt] if nt else [])
-            if _bits: rout("# " + " — ".join(_bits))
-            rout(c)
-        rout("# ===== end of commands =====")
-        rout("")
-    elif not tcc and not btm:
-        # A filter (--marks-only) can be what emptied the report: say so instead of "nothing captured".
-        rout("# (nothing carried a mark)" if MARKS_ONLY else "# (nothing captured)")
+            for c in _hits[:_SUMMARY_CAP]: rout("#   %s" % comment_cmd(c))
+            # A destructive command always keeps its mark line, as live; the others only when the header cut them.
+            for c in (_hits if _idx == 1 else _hits[_SUMMARY_CAP:]): _cut.setdefault(c, []).append(_title)
+            if len(_hits) > _SUMMARY_CAP:
+                rout("#   … and %d more, marked below" % (len(_hits) - _SUMMARY_CAP))
+    return _cut
+
+def _render_commands(entries, ends, _cut):
+    rout = rep_out
+    rout("")
+    rout("# " + "=" * 76)
+    rout("# ===== COMMANDS IN ORDER: review, keep only what to replay, never run it whole =====")
+    rout("# " + "=" * 76)
+    # In interactive zsh `#` starts a comment only with this option (off by default on macOS); bash and sh read
+    # the line as a failing command, absorbed by `|| true`.
+    rout("setopt interactivecomments 2>/dev/null || true")
+    # --mdm rewrites user paths into variables; the script is runnable only if it defines them first.
+    if MDM:
+        for _l in _mdm_script_header([e[0] for e in entries]): rout(_l)
+    # Comments ABOVE each command carry what the live stream prints under a line: the actor when it is a tool the
+    # app ran (`via lsregister`), and the notes that decide whether the line can be replayed.
+    _gp = _gaps(entries, ends or {})
+    if any(g >= _SLEEP_MIN for g in _gp):
+        rout("# NOTE: a `sleep` line is time nothing was RUNNING — measured from the end of the")
+        rout("#   command above it to the start of the next, so a slow command's own execution")
+        rout("#   is not counted twice. What is left is the app waiting for an effect, or you")
+        rout("#   at the keyboard. Keep them: waiting too long is safe, replaying too fast is not.")
+    for _e, _gap in zip(entries, _gp):
+        c, v, nt = _e[0], _e[3], (_e[4] if len(_e) > 4 else "")
+        if _gap >= _SLEEP_MIN:
+            # Own line above, like the live stream: a `#` after a command shares its line with it.
+            if _gap > _SLEEP_MAX: rout("# observed %ds, capped" % int(_gap))
+            rout("sleep %s" % sleep_arg(_gap))
+        _bits = ([("via %s" % inert_word(v))] if v else []) + ([nt] if nt else []) + _cut.get(c, [])
+        if _bits: rout("# " + " — ".join(_bits))
+        rout(c)
+    rout("# ===== end of commands =====")
+    rout("")
+
+def _render_footer():
+    rout = rep_out
     if _schema is not None and not STABLE:
         rout("# eslogger schema_version: %s" % inert_word(_schema))
+    if _lost and not STABLE:
+        rout("")
+        rout("# ⚠ eslogger dropped %d event(s) because Culprit fell behind; the capture is incomplete by that much:"
+             % sum(_lost.values()))
+        for _k in sorted(_lost):
+            rout("#   %d x %s" % (_lost[_k], inert_word(_k)))
     if _degraded and not STABLE:
         rout("")
         rout("# ⚠ %d event(s) were observed but could not be fully read:"
@@ -3741,12 +4725,116 @@ def _render_lines(entries, recovered, ends=None, tcc=None, btm=None):
         rout("#   The capture is incomplete by that much. If this is a new macOS,")
         rout("#   eslogger's event shape has moved — run with --debug to see it.")
 
+def _render_lines(entries, recovered, ends=None, tcc=None, btm=None, writes=None):
+    # `tcc`/`btm`/`writes` default to the live globals; a recovery passes what _read_report_file rebuilt.
+    tcc = rep_tcc if tcc is None else tcc
+    btm = rep_btm if btm is None else btm
+    writes = rep_writes if writes is None else writes
+    entries = _drop_subsumed(entries)
+    # Marks on the entry: destructive, network, persistence, secret. Anything carrying one survives.
+    if MARKS_ONLY:
+        entries = [e for e in entries if (len(e) > 1 and e[1]) or (len(e) > 2 and e[2])
+                   or (len(e) > 8 and e[8]) or (len(e) > 9 and e[9])]
+    rout = rep_out
+    # Computed once for STABLE and the full report: a privacy grant and what survives a reboot are state, not a
+    # step whose wording drifts.
+    _persist_lines = _persist_rollup_lines(entries, btm, writes)
+    _tcc_lines = _tcc_lines_for(tcc)
+    _writes_lines = _writes_lines_for(writes)
+    if STABLE:
+        _render_stable(entries, recovered, _persist_lines, _tcc_lines, _writes_lines)
+        return
+    _tag = " (recovered from an interrupted run — e.g. a reboot)" if recovered else ""
+    # A repeat kept for order is not another distinct command.
+    _nd = len(set(e[0] for e in entries))
+    rout("# ===== Culprit report%s — %d distinct command%s =====" %
+         (_tag, _nd, "" if _nd == 1 else "s"))
+    _cut = _render_marks_header(entries)
+    for _l in _persist_lines: rout(_l)
+    for _l in _tcc_lines: rout(_l)
+    for _l in _writes_lines: rout(_l)
+    for _l in _pkg_draft_report(entries, writes, recovered): rout(_l)
+    if entries:
+        _render_commands(entries, ends, _cut)
+    elif not tcc and not btm and not _writes_lines:
+        # A filter (--marks-only) can be what emptied the report: say so instead of "nothing captured".
+        rout("# (nothing carried a mark)" if MARKS_ONLY else "# (nothing captured)")
+    _render_footer()
+
+def _acc_read_tcc(p, escaped, tcc):
+    if len(p) < 8: return
+    _svc, _id, _short = p[1], p[2], p[6]
+    if escaped:
+        _svc, _id, _short = _unesc(_svc), _unesc(_id), _unesc(_short)
+    try: _tt = float(p[7]) if p[7] else None
+    except ValueError: _tt = None
+    # Last event per (service, identity) wins, as in rep_tcc; p[8] (app label) is optional.
+    _tlbl = p[8] if len(p) > 8 else ""
+    if escaped: _tlbl = _unesc(_tlbl)
+    tcc[(_svc, _id)] = (p[3], p[4], p[5], _short, _tt, _tlbl)
+
+def _acc_read_btm(p, escaped, btm):
+    if len(p) < 5: return
+    _act, _bpath, _kind_s, _bshort = p[1], p[2], p[3], p[4]
+    _blbl = p[5] if len(p) > 5 else ""
+    if escaped:
+        _bpath, _bshort, _blbl = _unesc(_bpath), _unesc(_bshort), _unesc(_blbl)
+    if _act == "add":
+        btm[_bpath] = (_kind_s, _bshort, _blbl)
+    elif _act == "remove":
+        btm.pop(_bpath, None)
+
+def _acc_read_write(p, escaped, writes):
+    if len(p) < 9: return
+    _op, _wp, _wl, _wc, _wm, _wr, _wv, _wd = p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]
+    if escaped:
+        _wp, _wl, _wr, _wv, _wd = _unesc(_wp), _unesc(_wl), _unesc(_wr), _unesc(_wv), _unesc(_wd)
+    if _op == "w":
+        # isdigit() is true for '²'; int() then raises and ends the recovery.
+        _wpid = int(p[9]) if len(p) > 9 and p[9].isascii() and p[9].isdigit() else None
+        writes[_wp] = (_wl, _wc, _wr, _wv, _wm == "1", _wpid)
+    elif _op in ("p", "a"):
+        _fold_acc(writes, _op, _wl, _wr, _wp, _wv, _wm == "1")
+    elif _op in ("m", "r"):
+        # The path itself and, for a directory, everything under it; a move follows the new name.
+        _pre = _wp.rstrip("/") + "/"
+        for _k in [k for k in writes if k == _wp or k.startswith(_pre)]:
+            _val = writes.pop(_k)
+            if _op == "m" and _wd:
+                if _val[2].startswith(_pre): _val = _val[:2] + (_wd.rstrip("/") + "/" + _val[2][len(_pre):],) + _val[3:]
+                writes[_wd + _k[len(_wp):]] = _val
+
+def _acc_read_cmd(p, escaped, entries, seen, ix):
+    if escaped:
+        p[1] = _unesc(p[1])
+        if len(p) > 2: p[2] = _unesc(p[2])
+        if len(p) > 3: p[3] = _unesc(p[3])
+    # As in record(): a synthesised line is taken verbatim; re-quoting would strip the quotes from a glob path.
+    _c = _report_form(p[1], p[0][4:5] == "1")
+    if _c in seen and not ix.reordered(_c, seen[_c]):
+        return
+    seen[_c] = len(entries); p[1] = _c
+    ix.add(len(entries), _c)
+    try: _t = float(p[4]) if len(p) > 4 and p[4] else None
+    except ValueError: _t = None
+    if _t is not None and not math.isfinite(_t): _t = None
+    try: _pid = int(p[5]) if len(p) > 5 and p[5] else None
+    except ValueError: _pid = None
+    _cwd = p[7] if len(p) > 7 else ""
+    if escaped: _cwd = _unesc(_cwd)
+    entries.append((p[1], p[0][:1] == "1", p[0][1:2] == "1",
+                    p[2] if len(p) > 2 else "", p[3] if len(p) > 3 else "",
+                    _t, _pid, len(p) > 6 and p[6] == "1",
+                    p[0][2:3] == "1", p[0][3:4] == "1", _cwd))
+
 def _read_report_file(path):
-    entries, seen, ends, tcc, btm = [], {}, {}, {}, {}
+    global _acc_t0
+    entries, seen, ends, tcc, btm, writes = [], {}, {}, {}, {}, {}
+    ix = _PosIx()
     escaped = False
     try:
         _fd = _rep_open(path, os.O_RDONLY)
-        if _fd is None: return entries, ends, tcc, btm
+        if _fd is None: return entries, ends, tcc, btm, writes
         with os.fdopen(_fd, encoding="utf-8", errors="surrogateescape") as f:
             for line in f:
                 # A torn tail (power cut mid-record) has no newline: half a command is never read as a command.
@@ -3757,55 +4845,34 @@ def _read_report_file(path):
                     escaped = len(p) > 1 and p[1] in ("2", "3")
                     continue
                 if p[0] == "X":                     # a process finished
-                    try: ends[int(p[1])] = float(p[2])
+                    try:
+                        _e = float(p[2])
+                        if math.isfinite(_e): ends[int(p[1])] = _e
                     except (ValueError, IndexError): pass
                     continue
                 if p[0] == "T":                     # a TCC change, see record_tcc()
-                    if len(p) < 8: continue
-                    _svc, _id, _short = p[1], p[2], p[6]
-                    if escaped:
-                        _svc, _id, _short = _unesc(_svc), _unesc(_id), _unesc(_short)
-                    try: _tt = float(p[7]) if p[7] else None
-                    except ValueError: _tt = None
-                    # Last event per (service, identity) wins, as in rep_tcc; p[8] (app label) is optional.
-                    _tlbl = p[8] if len(p) > 8 else ""
-                    if escaped: _tlbl = _unesc(_tlbl)
-                    tcc[(_svc, _id)] = (p[3], p[4], p[5], _short, _tt, _tlbl)
+                    _acc_read_tcc(p, escaped, tcc)
                     continue
                 if p[0] == "B":                     # a login item add/remove, see record_btm()
-                    if len(p) < 5: continue
-                    _act, _bpath, _kind_s, _bshort = p[1], p[2], p[3], p[4]
-                    _blbl = p[5] if len(p) > 5 else ""
-                    if escaped:
-                        _bpath, _bshort, _blbl = _unesc(_bpath), _unesc(_bshort), _unesc(_blbl)
-                    if _act == "add":
-                        btm[_bpath] = (_kind_s, _bshort, _blbl)
-                    elif _act == "remove":
-                        btm.pop(_bpath, None)
+                    _acc_read_btm(p, escaped, btm)
+                    continue
+                if p[0] == "S":                     # capture start of a --pkg-draft run
+                    try:
+                        _s = float(p[1])
+                        if math.isfinite(_s): _acc_t0 = min(_s, _acc_t0 or _s)
+                    except ValueError: pass
+                    continue
+                if p[0] == "W":                     # a written file, see record_write()
+                    _acc_read_write(p, escaped, writes)
                     continue
                 # A record type this reader does not recognise: never read as a command line.
-                if len(p[0]) == 1 and p[0].isalpha() and p[0] not in ("V", "X", "T", "B"):
+                if len(p[0]) == 1 and p[0].isalpha() and p[0] not in ("V", "X", "T", "B", "W", "S"):
                     continue
-                if escaped:
-                    p[1] = _unesc(p[1])
-                    if len(p) > 2: p[2] = _unesc(p[2])
-                    if len(p) > 3: p[3] = _unesc(p[3])
-                # As in record(): a synthesised line is taken verbatim; re-quoting would strip the quotes from a glob path.
-                _c = _report_form(p[1], p[0][4:5] == "1")
-                if _c in seen and not reordered(_c, (entries[k][0] for k in range(seen[_c] + 1, len(entries)))):
-                    continue
-                seen[_c] = len(entries); p[1] = _c
-                try: _t = float(p[4]) if len(p) > 4 and p[4] else None
-                except ValueError: _t = None
-                try: _pid = int(p[5]) if len(p) > 5 and p[5] else None
-                except ValueError: _pid = None
-                entries.append((p[1], p[0][:1] == "1", p[0][1:2] == "1",
-                                p[2] if len(p) > 2 else "", p[3] if len(p) > 3 else "",
-                                _t, _pid, len(p) > 6 and p[6] == "1",
-                                p[0][2:3] == "1", p[0][3:4] == "1"))
+                _acc_read_cmd(p, escaped, entries, seen, ix)
     except Exception: pass
-    return entries, ends, tcc, btm
+    return entries, ends, tcc, btm, writes
 
+_recovering = False   # a SIGTERM now must leave the accumulator whole (see _on_term)
 def recover_report():
     # At startup: a non-empty accumulator means a previous --report run was interrupted before it could render.
     # Print it, then clear it.
@@ -3814,15 +4881,20 @@ def recover_report():
     try:
         if not os.path.lexists(REPORT_FILE): return
     except Exception: return
-    ents, ends, tcc, btm = _read_report_file(REPORT_FILE)
-    if _rep_refused:
+    global _recovering
+    _recovering = True
+    ents, ends, tcc, btm, writes = _read_report_file(REPORT_FILE)
+    if _rep_acc.refused:
+        _recovering = False
         # Said out loud: silence would look like a clean previous stop.
         rep_out("# WARNING: an accumulator at %s was refused — a symlink, or not "
                 "owned by this run. Nothing was recovered from it, and it was left "
                 "untouched." % inert_word(REPORT_FILE))
         return
     # `or tcc or btm`: a run that saw only TCC changes or login items still has something to recover.
-    if ents or tcc or btm: _render_lines(ents, True, ends, tcc, btm)
+    if ents or tcc or btm or writes: _render_lines(ents, True, ends, tcc, btm, writes)
+    # Cleared before the truncate: from here a SIGTERM's render carries the recovered lines.
+    _recovering = False
     _fd = _rep_open(REPORT_FILE, os.O_WRONLY | os.O_TRUNC)
     if _fd is not None:
         try: os.close(_fd)
@@ -3831,12 +4903,12 @@ def recover_report():
 def render_report():
     if not REPORT: return
     _rep_sync()
-    _render_lines(rep, False, ended, rep_tcc, rep_btm)
+    _render_lines(rep, False, ended, rep_tcc, rep_btm, rep_writes)
     # Here and not in _render_lines: a recovery renders twice into one report, and this line proves the whole
     # report was written.
     rep_out(_REPORT_END)
     _rep_out_commit()
-    if REPORT_FILE and not _rep_out_bad:
+    if REPORT_FILE and not _rep_outf.bad:
         try: os.remove(REPORT_FILE)        # clean stop: nothing left to recover
         except Exception: pass
 
@@ -4407,18 +5479,15 @@ def positional_text(path, args, payload):
 
 pending_glob = {}     # (label, binary) -> (prefixes, time, real_glob, n_globs, n_paths)
 
-def payload_covers(payload, args, _depth=0):
-    # Is this bare command already covered by the printed payload? Compared as tokens: the payload keeps the app's quoting,
-    # the exec carries the shell's unquoted argv.
-    if not payload or not args: return False
+# The payload side of payload_covers, cached: each exec is compared with up to _PENDING_SHELL_MAX pending payloads,
+# and re-splitting their braces every time cost more than the rest of the event.
+_pc_prep = {}
+def _payload_prep(payload):
+    r = _pc_prep.get(payload)
+    if r is not None: return r
     # Operators dropped: `echo a|launchctl load X` still covers the bare `launchctl load X`.
     toks = [t for t in shell_tokens(payload) if not isinstance(t, _Op)]
-    if _depth < 8:
-        for t in toks:
-            for body in getattr(t, "subs", ()):
-                if payload_covers(body, args, _depth + 1): return True
-    want = [args[0].rsplit("/", 1)[-1]] + list(args[1:])
-    n = len(want)
+    subs = [body for t in toks for body in getattr(t, "subs", ())]
     # Words as written, then brace-expanded (`rm -rf /tmp/{a,b}` execs two paths); a quoted brace stays literal (_brace_words).
     _cands = [(toks, None)]
     _ex, _made = [], []
@@ -4426,13 +5495,33 @@ def payload_covers(payload, args, _depth=0):
         _w = _brace_words(t)
         _ex.extend(_w); _made.extend([_w[0] is not t] * len(_w))
     if len(_ex) != len(toks): _cands.append((_ex, _made))
-    for cand, made in _cands:
-        if n > len(cand): continue
-        for i in range(len(cand) - n + 1):
+    # Where each basename can start a match, in the order the scan tried them.
+    pos = {}
+    for ci, (cand, made) in enumerate(_cands):
+        for i, c in enumerate(cand):
             if made and made[i]: continue
-            if cand[i].rsplit("/", 1)[-1] == want[0] and all(
-                    _tok_eq(p, a) for p, a in zip(cand[i + 1:i + n], want[1:])):
-                return True
+            pos.setdefault(c.rsplit("/", 1)[-1], []).append((ci, i))
+    bodies = [m.group(1) or m.group(2) or "" for m in _SUBST_BODY_RE.finditer(payload)]
+    r = (subs, _cands, pos, bodies)
+    if len(payload) <= 8192:
+        if len(_pc_prep) >= 512: _pc_prep.clear()
+        _pc_prep[payload] = r
+    return r
+
+def payload_covers(payload, args, _depth=0):
+    # Is this bare command already covered by the printed payload? Compared as tokens: the payload keeps the app's quoting,
+    # the exec carries the shell's unquoted argv.
+    if not payload or not args: return False
+    subs, _cands, pos, _b = _payload_prep(payload)
+    if _depth < 8:
+        for body in subs:
+            if payload_covers(body, args, _depth + 1): return True
+    want = [args[0].rsplit("/", 1)[-1]] + list(args[1:])
+    n = len(want)
+    for ci, i in pos.get(want[0], ()):
+        cand = _cands[ci][0]
+        if i <= len(cand) - n and all(_tok_eq(p, a) for p, a in zip(cand[i + 1:i + n], want[1:])):
+            return True
     return False
 
 def _brace_split(w):
@@ -4481,8 +5570,8 @@ def _brace_words(t, _cap=64):
 _SUBST_BODY_RE = re.compile(r'\$\(([^()]*)\)|`([^`]*)`')
 def payload_substitutes(payload, args):
     # A command substitution arrives as its own exec (`pkill -U $(whoami) …` then a bare `whoami`): a fragment of the printed line.
-    for m in _SUBST_BODY_RE.finditer(payload or ""):
-        body = m.group(1) or m.group(2) or ""
+    if not payload: return False
+    for body in _payload_prep(payload)[3]:
         if body and payload_covers(body, args): return True
     return False
 
@@ -4595,6 +5684,10 @@ def writes_system_scope(path, args, _depth=0):
         if b in _COPY_READS_SRC:
             if system_scope(placed_dest(a)): return True
             continue
+        if b == "defaults":
+            # The domain is a bare path argument after the verb, not an option value.
+            _w = [x for x in a[1:] if not x.startswith("-")]
+            if len(_w) > 1 and _w[0] in ("write", "delete", "rename", "import") and system_scope(_w[1]): return True
         if b in _SCOPE_WRITERS or is_destructive(p, a):
             if any(x.startswith("/") and system_scope(x) for x in a[1:]): return True
     return False
@@ -4608,17 +5701,23 @@ _CODE_BUNDLES = (".framework", ".bundle", ".plugin", ".spreporter", ".kext",
 file_noted = set()    # labels already told these are reconstructed commands
 
 perm_noted = set()    # labels already told these are reconstructed commands
-def emit_perm(label, cmd, destr, path, kind, via="", actor=None):
-    scoped = system_scope(path)
+def _scoped_cmd(label, cmd, scoped):
     if scoped and not cmd.startswith("#"): cmd = "sudo " + cmd
     cmd = mdm_rewrite(cmd)
+    if repeated(label + "\x00" + cmd, cmd, time.time()): return None
+    return cmd
+
+def _unless_own_tool(cmd, via):
     # Never say "via chmod" on a chmod line; `sudo` comes off before comparing.
     _tool = cmd.split()
     _tool = _tool[1] if _tool[:1] == ["sudo"] else (_tool[0] if _tool else "")
-    via = via if via and via != _tool.lstrip("#") else ""
-    key = label + "\x00" + cmd
-    now = time.time()
-    if repeated(key, cmd, now): return
+    return via if via and via != _tool.lstrip("#") else ""
+
+def emit_perm(label, cmd, destr, path, kind, via="", actor=None):
+    scoped = system_scope(path)
+    cmd = _scoped_cmd(label, cmd, scoped)
+    if cmd is None: return
+    via = _unless_own_tool(cmd, via)
     # A permission change on a launch-item or helper location must reach the `⚠ persistence` section.
     _persist = is_persistence(path)
     _marks = ((["⚠ destructive"] if destr else [])
@@ -4644,14 +5743,9 @@ def emit_perm(label, cmd, destr, path, kind, via="", actor=None):
 xattr_noted = set()   # labels already told these are reconstructed commands
 def emit_xattr(label, cmd, path, name, via="", actor=None):
     scoped = system_scope(path)
-    if scoped and not cmd.startswith("#"): cmd = "sudo " + cmd
-    cmd = mdm_rewrite(cmd)
-    _tool = cmd.split()
-    _tool = _tool[1] if _tool[:1] == ["sudo"] else (_tool[0] if _tool else "")
-    via = via if via and via != _tool.lstrip("#") else ""
-    key = label + "\x00" + cmd
-    now = time.time()
-    if repeated(key, cmd, now): return
+    cmd = _scoped_cmd(label, cmd, scoped)
+    if cmd is None: return
+    via = _unless_own_tool(cmd, via)
     _persist = is_persistence(path)
     _marks = ((["⚠ system scope"] if scoped else [])
               + (["⚠ persistence"] if _persist else []))
@@ -4704,13 +5798,10 @@ def emit_file(label, verb, path, dst="", via="", actor=None, leaf=False, note=""
     else:
         _target = dst if verb in ("copied", "linked") and dst else path
         scoped = writing and system_scope(_target)
-    if scoped: cmd = "sudo " + cmd
-    cmd = mdm_rewrite(cmd)
+    cmd = _scoped_cmd(label, cmd, scoped)
+    if cmd is None: return
     # Name the actor only when it is not the app itself nor the tool being reconstructed.
     via = via if via and via != _VERB_TOOL.get(verb) else ""
-    key = label + "\x00" + cmd
-    now = time.time()
-    if repeated(key, cmd, now): return
     _persist = verb in ("moved", "copied", "linked") and is_persistence(dst)
     _marks = []
     if scoped: _marks.append("⚠ system scope")
@@ -4754,6 +5845,9 @@ def emit_file(label, verb, path, dst="", via="", actor=None, leaf=False, note=""
 
 # An app wiping a cache tree through the API emits one unlink per file and emptied directory: one act.
 del_buf = []          # [(label, path, via, time, actor, ts, leaf)] — a run of uncovered deletions
+DEL_BUF_MAX = 20000   # first size at which a partial flush runs
+DEL_BUF_HARD = 60000  # size at which everything is flushed, whatever the folders still hold
+_del_next = DEL_BUF_MAX
 
 # Directories holding unrelated content: three deletions sharing only one of these as ancestor are separate acts,
 # and `rm -rf <it>/*` would describe something no app did.
@@ -4841,11 +5935,8 @@ def emit_wipe(label, root, n, via="", whole=False, verified=False, actor=None):
     # Tree-wipe summary. `/*` (outside the quotes so the shell globs it) empties the directory without removing it.
     cmd = ("rm -rf %s" if whole else "rm -rf %s/*") % shq(root)
     scoped = system_scope(root)
-    if scoped: cmd = "sudo " + cmd
-    cmd = mdm_rewrite(cmd)
-    now = time.time()
-    key = label + "\x00" + cmd
-    if repeated(key, cmd, now): return
+    cmd = _scoped_cmd(label, cmd, scoped)
+    if cmd is None: return
     record(cmd, True, False, via,
            ("%d syscall deletions folded; %s verified empty afterwards" %
             (n, "removed" if whole else "left")) if verified else
@@ -4874,10 +5965,14 @@ def emit_wipe(label, root, n, via="", whole=False, verified=False, actor=None):
         out("C\t# NOTE: SUMMARY of %d entries erased %s by direct system calls (no shell command) — approximate, run with --no-fold for the exact per-file list"
             % (n, "with it" if whole else "under it"))
 
-def flush_deletes():
-    global del_buf, _EV_T
-    if not del_buf: return
-    buf, del_buf = del_buf, []
+def _fd_beneath(p, pool):   # p lies under some path of pool
+    k = p.find("/")
+    while k >= 0:
+        if p[:k] in pool: return True
+        k = p.find("/", k + 1)
+    return False
+
+def _fd_by_label(buf):
     seen, by_label = set(), {}
     acts = {}   # (label, path) -> (pid, pidversion) of the first deletion seen
     evts = {}   # (label, path) -> the first deletion's own event time (ts)
@@ -4886,149 +5981,194 @@ def flush_deletes():
         if (l, p) in seen: continue
         seen.add((l, p)); acts[(l, p)] = a; evts[(l, p)] = e; leaves[(l, p)] = lf
         by_label.setdefault(l, []).append((p, v, t))
-    # Indexed, not rescanned: a 100k-file wipe must not stall the pipe until ES drops events.
-    fold_ok = {}
-    def beneath(p, pool):   # p lies under some path of pool
-        k = p.find("/")
-        while k >= 0:
-            if p[:k] in pool: return True
-            k = p.find("/", k + 1)
-        return False
-    for lbl, items in by_label.items():
-        vias = dict((p, v) for p, v, _ in items)
-        stamps = dict((p, t) for p, _, t in items)
-        paths = [p for p, _, _ in items]
-        idx = dict((p, i) for i, p in enumerate(paths))
-        alive = [True] * len(paths)
-        anc, desc = [], {}   # path index -> its foldable ancestors; foldable dir -> indexes beneath it, in order
-        for i, p in enumerate(paths):
-            ups, d = [], p
-            while "/" in d and d != "/":
-                d = d.rsplit("/", 1)[0]
-                ok = fold_ok.get(d)
-                if ok is None: ok = fold_ok[d] = foldable(d)
-                if ok:
-                    ups.append(d); desc.setdefault(d, []).append(i)
-            anc.append(ups)
-        count = dict((d, len(ix)) for d, ix in desc.items())
-        head = dict.fromkeys(desc, 0)
-        def first(d):
-            ix, h = desc[d], head[d]
-            while h < len(ix) and not alive[ix[h]]: h += 1
-            head[d] = h
-            return ix[h] if h < len(ix) else -1
-        folds, blocked = [], set()
-        # A true fold (>=3 siblings gone) unsafe to glob: a predating survivor would be taken by `rm -rf <dir>/*`.
-        near_miss, _nm_seen = [], set()
-        members = {}
-        # Pass 1, repeated: the DEEPEST directory covering three or more of what is left summarises them;
-        # on a tie, the most covered, then the one whose first remaining path came first.
-        heap = [(-d.count("/"), -n, desc[d][0], d) for d, n in count.items() if n >= 3]
-        heapq.heapify(heap)
-        while heap:
-            _, nn, fi, best = heapq.heappop(heap)
-            if best in blocked or count[best] != -nn or first(best) != fi: continue   # stale entry
-            covered = [paths[i] for i in desc[best] if alive[i]]
-            _whole = best in idx and alive[idx[best]]
-            if _whole: covered.append(best)
-            # A dot-named direct child is not covered by `<dir>/*`.
-            _dotted = set() if _whole else set(
-                p for p in covered
-                if p[len(best):].lstrip("/").split("/")[0].startswith("."))
-            if _dotted:
-                covered = [p for p in covered if p not in _dotted]
-                if len(covered) < 3:
-                    blocked.add(best); continue
-            # Inspect first: a directory still holding files the app did not touch is not reported as emptied.
-            state = dir_state(best, min(stamps[p] for p in covered))
-            if state == "kept":
-                blocked.add(best)
-                _key = frozenset(covered)
-                if _key not in _nm_seen:
-                    _nm_seen.add(_key)
-                    near_miss.append((best, covered))
-                continue
-            members[best] = set(covered)
-            folds.append((best, len(covered), _whole, state == "empty"))
-            touched = set()
-            for p in covered:
-                i = idx[p]; alive[i] = False
-                for a in anc[i]:
-                    count[a] -= 1; touched.add(a)
-            for a in touched:
-                if count[a] >= 3 and a not in blocked:
-                    heapq.heappush(heap, (-a.count("/"), -count[a], first(a), a))
-        # Pass 2: a deleted directory subsumes the paths beneath it.
-        live = [p for i, p in enumerate(paths) if alive[i]]
-        live_set = set(live)
-        rest = [p for p in live if not beneath(p, live_set)]
-        rest_set = set(rest)
-        folds = [f for f in folds if f[0] not in rest_set and not beneath(f[0], rest_set)]
-        fold_of = {}
-        for f in folds:
-            for q in members[f[0]]: fold_of[q] = f
-        done = set()
-        nm_dir, nm_n, nm_cov = {}, {}, {}
-        for d, covered in near_miss:
-            nm_n[d] = len(covered); nm_cov[d] = covered
-            for p in covered:
-                nm_dir.setdefault(p, d)
-        nm_rest = {}
-        for p in rest:
-            if p in nm_dir: nm_rest.setdefault(nm_dir[p], []).append(p)
-        nm_done, globbed = set(), set()
-        for p in paths:
-            if p in globbed: continue
-            f = fold_of.get(p)
-            if f:
-                if f[0] in done: continue
-                done.add(f[0])
-                _v = set(vias[q] for q in members[f[0]])
-                # One process behind the whole fold names it; several do not (`via` only when one).
-                _a = set(acts[(lbl, q)] for q in members[f[0]])
-                # ts = the FIRST event of the fold (ISO strings sort as times).
-                _held = _EV_T
-                _EV_T = min((evts[(lbl, q)] for q in members[f[0]] if evts[(lbl, q)]), default=None)
-                try:
-                    emit_wipe(lbl, f[0], f[1], _v.pop() if len(_v) == 1 else "", f[2], f[3],
-                              actor=_a.pop() if len(_a) == 1 else None)
-                finally: _EV_T = _held
-            elif p in rest_set:
-                d = nm_dir.get(p)
-                if d and d not in nm_done:
-                    nm_done.add(d)
-                    g = None
-                    if not NDJSON:
-                        # Direct children only, never a dotfile (`*` skips it): a subfolder gets its own line.
-                        mem = [q for q in nm_rest.get(d, ()) if q.rsplit("/", 1)[0] == d
-                               and not q.rsplit("/", 1)[1].startswith(".")]
-                        if len(mem) >= 3: g = near_miss_glob(d, [q.rsplit("/", 1)[1] for q in mem])
-                    if g:
-                        mset = set(mem); globbed.update(mset)
-                        _v = set(vias[q] for q in mem)
-                        _a = set(acts[(lbl, q)] for q in mem)
-                        _held = _EV_T
-                        _EV_T = min((evts[(lbl, q)] for q in mem if evts[(lbl, q)]), default=None)
-                        try:
-                            emit_glob(lbl, d, g[0], sum(1 for q in nm_cov[d] if q in mset or beneath(q, mset)),
-                                      g[1], _v.pop() if len(_v) == 1 else "",
-                                      not all(leaves[(lbl, q)] for q in mem),
-                                      actor=_a.pop() if len(_a) == 1 else None)
-                        finally: _EV_T = _held
-                        _rest_n = len(nm_rest[d]) - len(mem)
-                        if _rest_n and not SOLO:
-                            out("C\t# NOTE: %d syscall deletions listed individually under %s — outside that glob"
-                                % (_rest_n, inert_word(d)))
-                    elif not NDJSON and not SOLO:
-                        out("C\t# NOTE: %d syscall deletions listed individually under %s — "
-                            "not folded, something there predates this run and a glob delete "
-                            "would remove more than was observed"
-                            % (nm_n[d], inert_word(d)))
-                if p in globbed: continue
-                _held = _EV_T
-                _EV_T = evts[(lbl, p)]
-                try: emit_file(lbl, "deleted", p, via=vias[p], actor=acts[(lbl, p)], leaf=leaves[(lbl, p)])
-                finally: _EV_T = _held
+    return by_label, acts, evts, leaves
+
+def _fd_ancestors(paths, fold_ok):
+    anc, desc = [], {}   # path index -> its foldable ancestors; foldable dir -> indexes beneath it, in order
+    for i, p in enumerate(paths):
+        ups, d = [], p
+        while "/" in d and d != "/":
+            d = d.rsplit("/", 1)[0]
+            ok = fold_ok.get(d)
+            if ok is None: ok = fold_ok[d] = foldable(d)
+            if ok:
+                ups.append(d); desc.setdefault(d, []).append(i)
+        anc.append(ups)
+    return anc, desc
+
+def _fd_fold_pass(paths, idx, alive, anc, desc, stamps):
+    # Marks what it folds dead in `alive`.
+    count = dict((d, len(ix)) for d, ix in desc.items())
+    head = dict.fromkeys(desc, 0)
+    def first(d):
+        ix, h = desc[d], head[d]
+        while h < len(ix) and not alive[ix[h]]: h += 1
+        head[d] = h
+        return ix[h] if h < len(ix) else -1
+    folds, blocked = [], set()
+    # A true fold (>=3 siblings gone) unsafe to glob: a predating survivor would be taken by `rm -rf <dir>/*`.
+    near_miss, _nm_seen = [], set()
+    members = {}
+    # Pass 1, repeated: the DEEPEST directory covering three or more of what is left summarises them;
+    # on a tie, the most covered, then the one whose first remaining path came first.
+    heap = [(-d.count("/"), -n, desc[d][0], d) for d, n in count.items() if n >= 3]
+    heapq.heapify(heap)
+    while heap:
+        _, nn, fi, best = heapq.heappop(heap)
+        if best in blocked or count[best] != -nn or first(best) != fi: continue   # stale entry
+        covered = [paths[i] for i in desc[best] if alive[i]]
+        _whole = best in idx and alive[idx[best]]
+        if _whole: covered.append(best)
+        # A dot-named direct child is not covered by `<dir>/*`.
+        _dotted = set() if _whole else set(
+            p for p in covered
+            if p[len(best):].lstrip("/").split("/")[0].startswith("."))
+        if _dotted:
+            covered = [p for p in covered if p not in _dotted]
+            if len(covered) < 3:
+                blocked.add(best); continue
+        # Inspect first: a directory still holding files the app did not touch is not reported as emptied.
+        state = dir_state(best, min(stamps[p] for p in covered))
+        if state == "kept":
+            blocked.add(best)
+            _key = frozenset(covered)
+            if _key not in _nm_seen:
+                _nm_seen.add(_key)
+                near_miss.append((best, covered))
+            continue
+        members[best] = set(covered)
+        folds.append((best, len(covered), _whole, state == "empty"))
+        touched = set()
+        for p in covered:
+            i = idx[p]; alive[i] = False
+            for a in anc[i]:
+                count[a] -= 1; touched.add(a)
+        for a in touched:
+            if count[a] >= 3 and a not in blocked:
+                heapq.heappush(heap, (-a.count("/"), -count[a], first(a), a))
+    return folds, members, near_miss
+
+def _fd_subsume(paths, alive, folds, members):
+    # Pass 2: a deleted directory subsumes the paths beneath it.
+    live = [p for i, p in enumerate(paths) if alive[i]]
+    live_set = set(live)
+    rest = [p for p in live if not _fd_beneath(p, live_set)]
+    rest_set = set(rest)
+    folds = [f for f in folds if f[0] not in rest_set and not _fd_beneath(f[0], rest_set)]
+    fold_of = {}
+    for f in folds:
+        for q in members[f[0]]: fold_of[q] = f
+    return rest, rest_set, fold_of
+
+def _fd_near_miss_index(near_miss, rest):
+    nm_dir, nm_cov = {}, {}
+    for d, covered in near_miss:
+        nm_cov[d] = covered
+        for p in covered:
+            nm_dir.setdefault(p, d)
+    nm_rest = {}
+    for p in rest:
+        if p in nm_dir: nm_rest.setdefault(nm_dir[p], []).append(p)
+    return nm_dir, nm_cov, nm_rest
+
+def _fd_emit_fold(lbl, f, members, vias, acts, evts):
+    global _EV_T
+    _v = set(vias[q] for q in members[f[0]])
+    # One process behind the whole fold names it; several do not (`via` only when one).
+    _a = set(acts[(lbl, q)] for q in members[f[0]])
+    # ts = the FIRST event of the fold (ISO strings sort as times).
+    _held = _EV_T
+    _EV_T = min((evts[(lbl, q)] for q in members[f[0]] if evts[(lbl, q)]), default=None)
+    try:
+        emit_wipe(lbl, f[0], f[1], _v.pop() if len(_v) == 1 else "", f[2], f[3],
+                  actor=_a.pop() if len(_a) == 1 else None)
+    finally: _EV_T = _held
+
+def _fd_emit_near_miss(lbl, d, nm_rest, nm_cov, fold_of, vias, acts, evts, leaves, globbed):
+    # Adds what its glob takes to `globbed`.
+    global _EV_T
+    g = None
+    if not NDJSON:
+        # Direct children only, never a dotfile (`*` skips it): a subfolder gets its own line.
+        mem = [q for q in nm_rest.get(d, ()) if q.rsplit("/", 1)[0] == d
+               and not q.rsplit("/", 1)[1].startswith(".")]
+        if len(mem) >= 3: g = near_miss_glob(d, [q.rsplit("/", 1)[1] for q in mem])
+    if g:
+        mset = set(mem); globbed.update(mset)
+        _v = set(vias[q] for q in mem)
+        _a = set(acts[(lbl, q)] for q in mem)
+        _held = _EV_T
+        _EV_T = min((evts[(lbl, q)] for q in mem if evts[(lbl, q)]), default=None)
+        try:
+            emit_glob(lbl, d, g[0], sum(1 for q in nm_cov[d] if q in mset or _fd_beneath(q, mset)),
+                      g[1], _v.pop() if len(_v) == 1 else "",
+                      not all(leaves[(lbl, q)] for q in mem),
+                      actor=_a.pop() if len(_a) == 1 else None)
+        finally: _EV_T = _held
+    # Only the lines that print under `d`: not what a deeper near miss, a fold or the glob took.
+    _ind = sum(1 for q in nm_rest.get(d, ()) if q not in globbed and q not in fold_of)
+    if g:
+        if _ind and not SOLO:
+            out("C\t# NOTE: %d syscall deletion%s listed individually under %s — outside that glob"
+                % (_ind, "" if _ind == 1 else "s", inert_word(d)))
+    elif _ind and not NDJSON and not SOLO:
+        out("C\t# NOTE: %d syscall deletion%s listed individually under %s — "
+            "not folded, something there predates this run and a glob delete "
+            "would remove more than was observed"
+            % (_ind, "" if _ind == 1 else "s", inert_word(d)))
+
+def _fd_emit_one(lbl, p, vias, acts, evts, leaves):
+    global _EV_T
+    _held = _EV_T
+    _EV_T = evts[(lbl, p)]
+    try: emit_file(lbl, "deleted", p, via=vias[p], actor=acts[(lbl, p)], leaf=leaves[(lbl, p)])
+    finally: _EV_T = _held
+
+def flush_deletes(final=True):
+    # Partial (final=False): the paths of a folder that still holds files stay pending, since the wipe may be
+    # mid-run and would be reported as scattered lines; the final flush judges them.
+    global del_buf, _del_next
+    if not del_buf: return
+    # del_buf stays whole until everything is emitted: a SIGTERM landing here (_on_term) must still find it.
+    buf = del_buf
+    held = set()
+    try:
+        by_label, acts, evts, leaves = _fd_by_label(buf)
+        # Indexed, not rescanned: a 100k-file wipe must not stall the pipe until ES drops events.
+        fold_ok = {}
+        for lbl, items in by_label.items():
+            vias = dict((p, v) for p, v, _ in items)
+            stamps = dict((p, t) for p, _, t in items)
+            paths = [p for p, _, _ in items]
+            idx = dict((p, i) for i, p in enumerate(paths))
+            alive = [True] * len(paths)
+            anc, desc = _fd_ancestors(paths, fold_ok)
+            folds, members, near_miss = _fd_fold_pass(paths, idx, alive, anc, desc, stamps)
+            rest, rest_set, fold_of = _fd_subsume(paths, alive, folds, members)
+            done = set()
+            nm_dir, nm_cov, nm_rest = _fd_near_miss_index(near_miss, rest)
+            nm_done, globbed = set(), set()
+            if not final:
+                for p in nm_dir:
+                    if p in rest_set: held.add((lbl, p))
+            for p in paths:
+                if p in globbed or (lbl, p) in held: continue
+                f = fold_of.get(p)
+                if f:
+                    if f[0] in done: continue
+                    done.add(f[0])
+                    _fd_emit_fold(lbl, f, members, vias, acts, evts)
+                elif p in rest_set:
+                    d = nm_dir.get(p)
+                    if d and d not in nm_done:
+                        nm_done.add(d)
+                        _fd_emit_near_miss(lbl, d, nm_rest, nm_cov, fold_of, vias, acts, evts, leaves, globbed)
+                    if p in globbed: continue
+                    _fd_emit_one(lbl, p, vias, acts, evts, leaves)
+    finally:
+        # Even when an emit raises: a stale buffer would fail every later flush, the final one included.
+        del_buf = [t for t in buf if (t[0], t[1]) in held] if held else []
+        _del_next = DEL_BUF_MAX if final else min(DEL_BUF_HARD, max(DEL_BUF_MAX, 2 * len(del_buf)))
 
 def handle_delete(label, path, via="", actor=None, leaf=False, ppid=None):
     # --no-fold: every unlink exactly, no glob-fold, no tree-summary.
@@ -5037,6 +6177,7 @@ def handle_delete(label, path, via="", actor=None, leaf=False, ppid=None):
     # A deletion a removal command already accounts for (its glob) folds into that command; otherwise it joins the syscall-deletion run.
     if not SHOW_NOISE and covered_by_wipe(label, path, time.time(), actor, ppid): return
     del_buf.append((label, path, via, time.time(), actor, _EV_T, leaf))
+    if len(del_buf) >= _del_next: flush_deletes(len(del_buf) >= DEL_BUF_HARD)
 
 def payload_reads_stdin(toks):
     # A stage after `|` is fed by that pipe, which the line carries: only a pipeline's first stage reads outside input.
@@ -5057,6 +6198,7 @@ def reads_stdin(binary, args):
 
 _URLISH_RE = re.compile(r'^[a-zA-Z][a-zA-Z0-9+.-]*://')
 _PATH_OPERAND_CMDS = _REMOVERS | _COPIERS | _PERM_CMDS | {"mkdir", "touch", "cat"}
+_LAUNCHCTL_DOMAIN_RE = re.compile(r"(?:gui|user|login|session|pid|system)/")
 def has_relative_path(args):
     # A relative path depends on the working directory; without it the line cannot replay. A bare word is a path only
     # where the command takes files (`rm build`), after `-o`, or as `.`/`..`: elsewhere it is a subcommand or a value.
@@ -5065,11 +6207,15 @@ def has_relative_path(args):
     cd = any(a in ("cd", "pushd") for a in args if not isinstance(a, _Op))
     b = args[0].rsplit("/", 1)[-1]
     skip = 1 if b in _PERM_CMDS else 0
+    node = b == "dscl"     # its first operand is a directory node: `.` is the local one
     prev = ""
     for a in args[1:]:
         p, prev = prev, a
         if isinstance(a, _Op): continue
+        if node and not a.startswith("-"):
+            node = False; continue
         if a.startswith(("/", "-", "~")): continue
+        if b == "launchctl" and _LAUNCHCTL_DOMAIN_RE.match(a): continue   # gui/501 is a domain, not a folder
         if _URLISH_RE.match(a): continue
         if "/" in a: return True
         if cd: continue
@@ -5101,13 +6247,7 @@ def argv0_differs(path, args):
     try: return dedup_name(os.path.realpath(path)).lower() != a0
     except Exception: return True
 
-def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
-    # Judged on both names: a `/bin/rm` run as `ls` is still a removal. Printed under the executable's.
-    _orig = args
-    _liar = argv0_differs(path, args)
-    if _liar: args = [path] + list(args[1:])
-    eff_path, eff_args, payload = effective(path, args)
-    _jp, _ja = judged(eff_path, eff_args)
+def _emit_cmd(path, args, payload):
     # shlex.quote, not cmd_quote, for argv: execve tokens are post-expansion, so `*` is literal. A payload prints bare only as one
     # simple command of plain words that round-trips through the shell; anything else is printed as the quoted call.
     _show_payload = (payload and not _CTL_ANY_RE.search(payload)
@@ -5116,6 +6256,9 @@ def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
     _pw = shell_c_index(args) + 1 if payload else -1
     cmd = payload if _show_payload else (" ".join(shq(a, k == _pw) for k, a in enumerate(args)) if args else path)
     cmd = mdm_rewrite(cmd)
+    return _show_payload, cmd
+
+def _emit_dedup_key(label, path, args, payload):
     # Dedup on a normalised form: `sh -c 'tmutil stopbackup'` and the `tmutil stopbackup` it becomes count once, as do a git shim
     # and the Xcode git it re-execs. A payload reading $1 is keyed on its whole call.
     if payload and shell_positional(path, args, payload):
@@ -5126,9 +6269,9 @@ def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
         key = label + "\x00" + dedup_name(args[0]) + " " + " ".join(args[1:])
     else:
         key = label + "\x00" + path
-    now = time.time()
-    _binary = _jp.rsplit("/", 1)[-1]
-    _gkey = (label, _binary)
+    return key
+
+def _emit_register_covers(label, _binary, _ja, now, pid, pidver):
     # What a removal covers, so its per-file unlink events fold into it.
     if _binary in _REMOVERS and not SHOW_NOISE:
         for _a in _ja[1:]:
@@ -5151,58 +6294,68 @@ def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
         for _a in _ja[1:]:
             if _a.startswith("/"): perm_targets.append((label, _canon(_a), now))
         if len(perm_targets) > 4000: del perm_targets[:2000]
-    if not SHOW_NOISE:
-        _prev = pending_glob.get(_gkey)
-        if _prev and now - _prev[1] < _PENDING_GLOB_S:
-            _paths = [a for a in _ja[1:] if a.startswith("/")]
-            # An expansion carries FEWER patterns than its source, and no fewer paths.
-            if (_paths and _prev[0] and glob_count(_ja) < _prev[3]
-                    and len(_paths) >= _prev[4]
-                    # Under one of the heads, not merely containing it (`/Library/Caches/com.evil.payload` is no expansion).
-                    and all(any(x.startswith(p) for p in _prev[0])
-                            for x in _paths)):
-                def _tail(x):
-                    p = max((p for p in _prev[0] if x.startswith(p)),
-                            key=len, default="")
-                    if not p: return x.rstrip("/").rsplit("/", 1)[-1]
-                    # From the last component boundary in the prefix, so `CoreDuet*` expanding to `CoreDuetd` reads whole.
-                    t = x[p.rfind("/") + 1:].lstrip("/")
-                    return t or x.rstrip("/").rsplit("/", 1)[-1]
-                _names = [inert_word(_tail(x)) for x in _paths]
-                _shown = ", ".join(_names[:4])
-                if len(_names) > 4: _shown += " +%d more" % (len(_names) - 4)
-                # `~/Library/Safari` is not a pattern: a resolved home must not read as a glob that matched one file.
-                if _prev[2]:
-                    out("C\t# NOTE: the shell expanded that pattern to %d path%s: %s"
-                        % (len(_paths), "" if len(_paths) == 1 else "s", _shown))
-                else:
-                    out("C\t# NOTE: the shell resolved that path to %s" % inert_word(_paths[0]))
-                del pending_glob[_gkey]
-                return
-        if has_glob(_ja):
-            pending_glob[_gkey] = (glob_dirs(_ja), now,
-                                   any("*" in a or "?" in a for a in _ja[1:]),
-                                   glob_count(_ja),
-                                   len([a for a in _ja[1:] if a.startswith("/")]))
-            if len(pending_glob) > 500: pending_glob.clear()
-        if payload:
-            # A positional template folds nothing (its `$` matches any word): only its resolved form does.
-            if not shell_positional(path, args, payload):
-                _remember_payload(label, payload, now)
+
+def _emit_glob_expanded(_gkey, _ja, now):
+    # True when this exec is the shell's expansion of a pattern just printed: its note is printed instead.
+    _prev = pending_glob.get(_gkey)
+    if _prev and now - _prev[1] < _PENDING_GLOB_S:
+        _paths = [a for a in _ja[1:] if a.startswith("/")]
+        # An expansion carries FEWER patterns than its source, and no fewer paths.
+        if (_paths and _prev[0] and glob_count(_ja) < _prev[3]
+                and len(_paths) >= _prev[4]
+                # Under one of the heads, not merely containing it (`/Library/Caches/com.evil.payload` is no expansion).
+                and all(any(x.startswith(p) for p in _prev[0])
+                        for x in _paths)):
+            def _tail(x):
+                p = max((p for p in _prev[0] if x.startswith(p)),
+                        key=len, default="")
+                if not p: return x.rstrip("/").rsplit("/", 1)[-1]
+                # From the last component boundary in the prefix, so `CoreDuet*` expanding to `CoreDuetd` reads whole.
+                t = x[p.rfind("/") + 1:].lstrip("/")
+                return t or x.rstrip("/").rsplit("/", 1)[-1]
+            _names = [inert_word(_tail(x)) for x in _paths]
+            _shown = ", ".join(_names[:4])
+            if len(_names) > 4: _shown += " +%d more" % (len(_names) - 4)
+            # `~/Library/Safari` is not a pattern: a resolved home must not read as a glob that matched one file.
+            if _prev[2]:
+                out("C\t# NOTE: the shell expanded that pattern to %d path%s: %s"
+                    % (len(_paths), "" if len(_paths) == 1 else "s", _shown))
             else:
-                _rp = positional_text(path, args, payload)
-                if _rp: _remember_payload(label, _rp, now)
-        elif args:
-            for _p, _pt in reversed(pending_shell.get(label, ())):
-                if now - _pt >= _PENDING_SHELL_S: continue
-                if payload_covers(_p, args) or payload_substitutes(_p, args): return
-            # A non-shell wrapper folds nowhere (`disclaimer /bin/ps …` and the `/bin/ps …` it execs are one act): remember the inner line.
-            _inner = payload_argv(path, args)
-            if (len(_inner) > 1 and _inner[0].startswith("/") and _inner[0] != path
-                    # The wrapper's own basename, not the judged one: `judged` peels to a NOISE script (`brew.sh`).
-                    and path.rsplit("/", 1)[-1] not in _KNOWN_CMDS):
-                _remember_payload(label, " ".join(shlex.quote(a) for a in _inner), now)
-    if repeated(key, cmd, now): return
+                out("C\t# NOTE: the shell resolved that path to %s" % inert_word(_paths[0]))
+            del pending_glob[_gkey]
+            return True
+    return False
+
+def _emit_remember_glob(_gkey, _ja, now):
+    if has_glob(_ja):
+        pending_glob[_gkey] = (glob_dirs(_ja), now,
+                               any("*" in a or "?" in a for a in _ja[1:]),
+                               glob_count(_ja),
+                               len([a for a in _ja[1:] if a.startswith("/")]))
+        if len(pending_glob) > 500: pending_glob.clear()
+
+def _emit_payload_folded(label, path, args, payload, now):
+    # True when a shell payload printed earlier already carries this exec.
+    if payload:
+        # A positional template folds nothing (its `$` matches any word): only its resolved form does.
+        if not shell_positional(path, args, payload):
+            _remember_payload(label, payload, now)
+        else:
+            _rp = positional_text(path, args, payload)
+            if _rp: _remember_payload(label, _rp, now)
+    elif args:
+        for _p, _pt in reversed(pending_shell.get(label, ())):
+            if now - _pt >= _PENDING_SHELL_S: continue
+            if payload_covers(_p, args) or payload_substitutes(_p, args): return True
+        # A non-shell wrapper folds nowhere (`disclaimer /bin/ps …` and the `/bin/ps …` it execs are one act): remember the inner line.
+        _inner = payload_argv(path, args)
+        if (len(_inner) > 1 and _inner[0].startswith("/") and _inner[0] != path
+                # The wrapper's own basename, not the judged one: `judged` peels to a NOISE script (`brew.sh`).
+                and path.rsplit("/", 1)[-1] not in _KNOWN_CMDS):
+            _remember_payload(label, " ".join(shlex.quote(a) for a in _inner), now)
+    return False
+
+def _emit_marks(path, _orig, _liar, eff_path, eff_args, _jp, _ja):
     _destr = bool(destructive_stage(eff_args))
     _net = network_stage(eff_args)
     # A command placing a file where software installs itself is what `⚠ persistence` catches: mark it.
@@ -5223,12 +6376,9 @@ def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
     if _persist: _marks.append("⚠ persistence")
     if _secret: _marks.append("⚠ secret")
     if _scoped: _marks.append("⚠ system scope")
-    # --no-queries: after every fold registered this line (its payload still absorbs the pipeline stages that follow); never for a marked line.
-    if NO_QUERIES and not _marks and is_query(payload or cmd, eff_args, bool(payload)):
-        debug_filtered("%s (query)" % cmd)
-        return
-    _pipes = (payload_reads_stdin(eff_args) if payload else reads_stdin(eff_path.rsplit("/", 1)[-1], eff_args))
-    _relative = bool(cwd) and has_relative_path(_ja)
+    return _destr, _net, _persist, _secret, _scoped, _marks
+
+def _emit_notes(via_helper, _scoped, _pipes, _relative, cwd, _liar, _orig, path):
     _notes = []
     if via_helper: _notes.append("⚠ run as root by a privileged helper — prefix with sudo")
     elif _scoped: _notes.append("⚠ writes outside what the user can write — prefix with sudo")
@@ -5236,19 +6386,17 @@ def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
     if _relative: _notes.append("run from %s" % inert_word(cwd))
     _a0note = "argv[0] is %s, executable is %s" % (inert_word(_orig[0]), inert_word(path)) if _liar else ""
     if _a0note: _notes.append(_a0note)
-    # Literal unless the line is a shell payload: an argv's `*` is a real filename character (see shq above),
-    # and _report_form's cmd_quote would lift it out of the quotes.
-    record(cmd, _destr, _net, note=" — ".join(_notes), pid=pid, persist=_persist,
-           secret=_secret, literal=not _show_payload)
-    mdm_header()
-    if NDJSON:
-        # via stays null: the actor IS the exec'd image the "app" field names; via is for emit_file/emit_perm.
-        _x = {}
-        if via_helper: _x["via_helper"] = True
-        if _pipes: _x["stdin_pipe"] = True
-        if _relative: _x["cwd"] = mdm_rewrite(cwd)
-        json_out("exec", label, cmd, None, _marks, actor=(pid, pidver), extra=_x)
-        return
+    return _notes, _a0note
+
+def _emit_json(label, cmd, _marks, via_helper, _pipes, _relative, cwd, pid, pidver):
+    # via stays null: the actor IS the exec'd image the "app" field names; via is for emit_file/emit_perm.
+    _x = {}
+    if via_helper: _x["via_helper"] = True
+    if _pipes: _x["stdin_pipe"] = True
+    if _relative: _x["cwd"] = mdm_rewrite(cwd)
+    json_out("exec", label, cmd, None, _marks, actor=(pid, pidver), extra=_x)
+
+def _emit_text(label, cmd, _marks, via_helper, _scoped, _pipes, _relative, cwd, _a0note):
     if SOLO:
         if _marks: out("C\t# " + " ".join(_marks))   # above the command, never after it
     else:
@@ -5268,6 +6416,306 @@ def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
         out("C\t# NOTE: reads its input from a pipe — that input is not captured, so this line alone will not replay")
     if _relative:
         out("C\t# NOTE: run from %s — the relative paths above resolve against it" % inert_word(cwd))
+
+def emit(label, path, args, via_helper=False, cwd="", pid=None, pidver=None):
+    # Judged on both names: a `/bin/rm` run as `ls` is still a removal. Printed under the executable's.
+    _orig = args
+    _liar = argv0_differs(path, args)
+    if _liar: args = [path] + list(args[1:])
+    eff_path, eff_args, payload = effective(path, args)
+    _jp, _ja = judged(eff_path, eff_args)
+    _show_payload, cmd = _emit_cmd(path, args, payload)
+    key = _emit_dedup_key(label, path, args, payload)
+    now = time.time()
+    _binary = _jp.rsplit("/", 1)[-1]
+    _gkey = (label, _binary)
+    _emit_register_covers(label, _binary, _ja, now, pid, pidver)
+    if not SHOW_NOISE:
+        if _emit_glob_expanded(_gkey, _ja, now): return
+        _emit_remember_glob(_gkey, _ja, now)
+        if _emit_payload_folded(label, path, args, payload, now): return
+    if repeated(key, cmd, now): return
+    _destr, _net, _persist, _secret, _scoped, _marks = _emit_marks(path, _orig, _liar, eff_path, eff_args, _jp, _ja)
+    # --no-queries: after every fold registered this line (its payload still absorbs the pipeline stages that follow); never for a marked line.
+    if NO_QUERIES and not _marks and is_query(payload or cmd, eff_args, bool(payload)):
+        debug_filtered("%s (query)" % cmd)
+        return
+    _pipes = (payload_reads_stdin(eff_args) if payload else reads_stdin(eff_path.rsplit("/", 1)[-1], eff_args))
+    _relative = bool(cwd) and has_relative_path(_ja)
+    _notes, _a0note = _emit_notes(via_helper, _scoped, _pipes, _relative, cwd, _liar, _orig, path)
+    # Literal unless the line is a shell payload: an argv's `*` is a real filename character (see shq above),
+    # and _report_form's cmd_quote would lift it out of the quotes.
+    # A draft needs the cwd of a bare relative name too (`sh setup.sh`), which _relative does not see.
+    record(cmd, _destr, _net, note=" — ".join(_notes), pid=pid, persist=_persist,
+           secret=_secret, literal=not _show_payload, cwd=cwd if (_relative or PKG_DRAFT) else "")
+    mdm_header()
+    if NDJSON:
+        _emit_json(label, cmd, _marks, via_helper, _pipes, _relative, cwd, pid, pidver)
+        return
+    _emit_text(label, cmd, _marks, via_helper, _scoped, _pipes, _relative, cwd, _a0note)
+
+# ============================================================================
+# FILES WRITTEN
+# ============================================================================
+# Stated as information, never replayed: the content is not in the event.
+
+WRITE_CAP = 100000
+_WR_PEND_MAX = 4096
+_WR_PEND_TTL = 30.0
+_WRITE_NOISE_DIRS = ("/dev/", "/private/var/folders/", "/var/folders/", "/private/tmp/", "/tmp/",
+                     "/private/var/log/", "/var/log/", "/Library/Caches/")
+_WRITE_TEMP_DIRS = ("/private/var/folders/", "/var/folders/", "/private/tmp/", "/tmp/")
+_WRITE_NOISE_RE = re.compile(r"(?:/Users/[^/]+|/private/var/root|/var/root)/Library/Caches/")
+_WRITE_NOISE_NAME_RE = re.compile(r"\.zcompdump|\.z\.[0-9]+$")
+def write_noise(path):
+    if path.startswith(_WRITE_NOISE_DIRS) or _WRITE_NOISE_RE.match(path): return True
+    b = path.rsplit("/", 1)[-1]
+    return b in (".zsh_history", ".bash_history") or _WRITE_NOISE_NAME_RE.match(b) is not None
+
+def _write_tempish(path):
+    # The filler heuristic only for a hidden name: cache.4f3a2b1c is a real one.
+    b = path.rsplit("/", 1)[-1]
+    if _scratch_name(path, b): return True
+    t = [x for x in _NAME_SEP_RE.split(b) if x]
+    return bool(t) and (t[-1].lower() in _TEMP_WORDS or (b.startswith(".") and temp_name(path, "")))
+
+_OWN_AREA_RE = re.compile(r"(/Users/[^/]+|/private/var/root|/var/root)/Library/(Containers|Group Containers|Application Support"
+                          r"|Application Scripts|HTTPStorages|Saved Application State|WebKit|Logs|Cookies|Preferences)/([^/]+)")
+def own_data_root(path, label, proc):
+    m = _OWN_AREA_RE.match(path)
+    if not m: return ""
+    area, x = m.group(2), m.group(3).lower()
+    ids = {label.lower(), field(proc, "signing_id").lower()}
+    ids.update(b.lower() for b, l in TARGET_BUNDLE_IDS.items() if l == label)
+    ids = [i for i in ids if len(i) >= 3]
+    team = field(proc, "team_id").lower()
+    # The publisher folder (reverse-DNS 2nd component) of an installer's data, in Application Support only.
+    pubs = set()
+    if area == "Application Support":
+        for i in (field(proc, "signing_id").lower(), *(b.lower() for b, l in TARGET_BUNDLE_IDS.items() if l == label)):
+            c = i.split(".")
+            if len(c) >= 3: pubs.add(re.sub(r"[^a-z0-9]", "", c[1]))
+        pubs = {p for p in pubs if len(p) >= 4 and p != "apple"}
+    if not (x in ids or any(x.startswith(i + ".") for i in ids)
+            or (area == "Group Containers" and team and x.startswith(team + "."))
+            or re.sub(r"[^a-z0-9]", "", x) in pubs):
+        return ""
+    base = m.group(1) + "/Library/" + area + "/"
+    root = base if area in ("Preferences", "Cookies") else base + m.group(3) + "/"
+    return root if len(path) > len(root) and path.startswith(root) else ""
+
+_newdir = {}   # directory -> the topmost directory born since the capture started, "" if none
+def new_dir_root(d0):
+    d, chain, base = d0, [], ""
+    while True:
+        if d in _newdir: base = _newdir[d]; break
+        if not foldable(d): break
+        try: born = os.lstat(d).st_birthtime
+        except Exception: break
+        if born < _T0: break
+        chain.append(d)
+        d = d.rsplit("/", 1)[0]
+    root = base or (chain[-1] + "/" if chain else "")
+    if len(_newdir) > TRACK_CAP: _newdir.clear()
+    _newdir[d0] = root
+    for c in chain: _newdir[c] = root
+    return root
+
+_BUNDLE_EXT = (".app", ".plugin", ".bundle", ".framework")
+def bundle_root(path):
+    # The OUTERMOST bundle above the file: a framework inside an app is the app's.
+    d = path.rsplit("/", 1)[0]
+    root = ""
+    while d.count("/") >= 1:
+        if d.lower().endswith(_BUNDLE_EXT): root = d + "/"
+        d = d.rsplit("/", 1)[0]
+    return root
+
+_wr_seen = {}      # (label, path) -> [time, count, mapped_only, class, root, via, actor]
+_wr_index = {}     # path -> the labels that wrote it, the files written so far
+_wr_anc = {}       # directory -> how many written paths lie under it
+_wr_pending = {}   # temp path -> (time, label, modified, via, actor, proc), awaiting its rename
+_wr_root_live = set()
+_wr_dir_live = {}
+write_noted = set()
+def _wr_dirs(path):
+    # Ends on a path without a leading "/" too: rsplit of a bare word returns it unchanged.
+    d = path
+    while "/" in d:
+        d = d.rsplit("/", 1)[0]
+        if d: yield d
+def _wr_track(path, label, ent):
+    # Several labels can write one path: drop them all, or a stale entry outlives the delete.
+    if path not in _wr_index:
+        for d in _wr_dirs(path): _wr_anc[d] = _wr_anc.get(d, 0) + 1
+    _wr_index.setdefault(path, set()).add(label)
+    _wr_seen[(label, path)] = ent
+def _wr_untrack(path):
+    labels = _wr_index.pop(path, None)
+    if labels is None: return []
+    out = [(l, _wr_seen.pop((l, path), None)) for l in labels]
+    for d in _wr_dirs(path):
+        n = _wr_anc.get(d, 0) - 1
+        if n > 0: _wr_anc[d] = n
+        else: _wr_anc.pop(d, None)
+    return out
+def _wr_affected(p):
+    # The path itself and, for a directory, every written path under it.
+    q = p.rstrip("/") + "/"
+    return ([p] if p in _wr_index else []) + ([x for x in _wr_index if x.startswith(q)] if p in _wr_anc else [])
+
+def write_follow(kind, body):
+    # Final state: a written file later removed is gone; a moved one follows its name.
+    if kind == "unlink":
+        p = any_path(body.get("target"))
+        if not p: return
+        _wr_pending.pop(p, None)
+        _aff = _wr_affected(p)
+        for q in _aff:
+            _wr_untrack(q)
+            rep_writes.pop(q, None)
+        if _aff: record_write("r", p)
+        return
+    s, d = any_path(body.get("source")), rename_dest(body)
+    if not s: return
+    pend = _wr_pending.pop(s, None)
+    if pend is not None and d and time.time() - pend[0] <= _WR_PEND_TTL and (SHOW_NOISE or not write_noise(d)):
+        handle_write(pend[1], d, pend[2], pend[3], pend[4], pend[5])
+    _aff = _wr_affected(s)
+    if _aff: record_write("m" if d else "r", s, dst=d)
+    _sp = s.rstrip("/") + "/"
+    for q in _aff:
+        rs, rw = _wr_untrack(q), rep_writes.pop(q, None)
+        if not d: continue
+        nq = d + q[len(s):]
+        for r in rs:
+            if r[1] is None: continue
+            # A new directory's root moves with it, or the report names both the old and the new name.
+            if r[1][4].startswith(_sp): r[1][4] = d.rstrip("/") + "/" + r[1][4][len(_sp):]
+            _wr_track(nq, r[0], r[1])
+        if rw is not None:
+            if rw[2].startswith(_sp): rw = rw[:2] + (d.rstrip("/") + "/" + rw[2][len(_sp):],) + rw[3:]
+            rep_writes[nq] = rw
+
+_WRITE_NOTE = ("a written file is stated, not reproduced — its content is not in the event. Its own data, a new directory "
+               "and an existing bundle are named once; --report counts them, --no-fold lists them")
+_WRITE_AREA = {"outside": "outside", "persistence": "outside", "own": "own_data", "new": "new_directory",
+               "bundle": "existing_bundle"}
+_WRITE_WHERE = {"own": "its own data", "new": "a new directory", "bundle": "an existing bundle"}
+def _write_live(label, path, mapped, via, actor, cls, root):
+    if QUIET: return
+    if (cls in ("outside", "persistence") and not SHOW_NOISE
+            and covered_by_copy(label, path, time.time())): return
+    summary = cls in ("own", "new", "bundle") and not NDJSON
+    if summary:
+        if (label, root) in _wr_root_live: return
+        _wr_root_live.add((label, root))
+    elif cls != "persistence":
+        par = path.rsplit("/", 1)[0]
+        n = _wr_dir_live.get(par, 0) + 1
+        if len(_wr_dir_live) > TRACK_CAP: _wr_dir_live.clear()
+        _wr_dir_live[par] = n
+        if n > _SUMMARY_CAP:
+            if n == _SUMMARY_CAP + 1 and not NDJSON:
+                flush_deletes()
+                out("C\t# FILES WRITTEN: … more under %s, not repeated live" % inert_word(mdm_rewrite(par)))
+            return
+    flush_deletes()
+    mdm_header()
+    marks = [] if summary else ((["⚠ system scope"] if system_scope(path) else [])
+                                + (["⚠ persistence"] if cls == "persistence" else []))
+    if NDJSON:
+        obj = {"type": "write", "ts": ts_iso(), "path": mdm_rewrite(path),
+               "how": "mapped" if mapped else "modified", "area": _WRITE_AREA[cls],
+               "root": mdm_rewrite(root) if root else None,
+               "marks": [_MARK_TOKEN.get(m, m) for m in marks], "via": via or None,
+               "app": label or None, "pid": actor[0], "pidver": actor[1]}
+        raw_out("C\t" + nd_dumps(obj))
+        return
+    if summary:
+        head = "FILES WRITTEN in %s: %s…" % (_WRITE_WHERE[cls], inert_word(mdm_rewrite(root)))
+    else:
+        head = "FILE WRITTEN%s: %s" % (" (mapped writable)" if mapped else "", inert_word(mdm_rewrite(path)))
+    out("C\t# " + head + (" — via %s" % inert_word(via) if via else "") + _app_suffix(label)
+        + (("   " + "  ".join(marks)) if marks else ""))
+    if label not in write_noted:
+        write_noted.add(label)
+        out("C\t# NOTE: " + _WRITE_NOTE)
+
+def handle_write(label, path, modified, via, actor, proc, noise=False):
+    persist = is_persistence(path)
+    if DESTRUCTIVE_ONLY and not persist: return
+    now = time.time()
+    if not SHOW_NOISE and (noise or _write_tempish(path)):
+        # A save's scratch name: the file it is renamed to is the one that was written.
+        if len(_wr_pending) >= _WR_PEND_MAX:
+            degrade("close: temp-file budget reached, pending saves forgotten")
+            _wr_pending.clear()
+        _wr_pending[path] = (now, label, modified, via, actor, proc)
+        return
+    ent = _wr_seen.get((label, path))
+    if ent is not None:
+        ent[1] += 1
+        if modified and ent[2]:
+            ent[2] = False
+            record_write("w", path, label, ent[3], ent[4], via, False, pid=actor[0])
+        return
+    if len(_wr_seen) >= WRITE_CAP and not persist:
+        degrade("close: written-file budget reached, path not tracked")
+        return
+    cls, root = "persistence" if persist else "outside", ""
+    if not persist and not NOFOLD:
+        root = own_data_root(path, label, proc)
+        if root: cls = "own"
+        else:
+            root = new_dir_root(path.rsplit("/", 1)[0])
+            if root: cls = "new"
+            else:
+                # Rewritten in place: a bundle that already existed is one root, not one line per file.
+                root = bundle_root(path)
+                if root: cls = "bundle"
+    _wr_track(path, label, [now, 1, not modified, cls, root, via, actor])
+    _write_live(label, path, not modified, via, actor, cls, root)
+    record_write("w", path, label, cls, root, via, not modified, pid=actor[0])
+
+_mode_live = set()   # (label, root, world-writable) already said
+def mode_fold(label, path, mode):
+    # A mode set on what the app just wrote is part of the copy; world-writable stays apart, setuid never folds.
+    if SHOW_NOISE or NOFOLD or NDJSON or mode & 0o7000: return False
+    par = path.rsplit("/", 1)[0]
+    root, what = new_dir_root(par), "in a new directory"
+    if not root and label in _wr_index.get(path, ()):
+        _e = _wr_seen.get((label, path))
+        root, what = (_e[4] if _e and _e[4] else par + "/"), "on files it wrote under"
+    if not root: return False
+    ww = bool(mode & 0o002)
+    record_fold("p", label, root, "ww" if ww else "", "%04o" % mode, ww)
+    if (label, root, ww) in _mode_live: return True
+    _mode_live.add((label, root, ww))
+    if not QUIET and (ww or not DESTRUCTIVE_ONLY):
+        flush_deletes()
+        mdm_header()
+        out("C\t# MODES SET%s %s: %s…%s" % (" world-writable" if ww else "", what, inert_word(mdm_rewrite(root)), _app_suffix(label)))
+    return True
+
+_ASIDE_RE = re.compile(r"((?:/private)?/tmp|(?:/private)?/var/folders/[^/]+/[^/]+/[^/]+)/([^/]+)/")
+_aside_live = {}     # (label, temp root) -> files moved there so far
+def aside_over_cap(label, src, dst):
+    # An installer's rollback copy into a temp folder: still a removal, so capped, never hidden.
+    if SHOW_NOISE or NOFOLD or NDJSON or src.startswith(_WRITE_TEMP_DIRS): return False
+    m = _ASIDE_RE.match(dst)
+    if not m: return False
+    root = m.group(1) + "/" + m.group(2) + "/"
+    if len(_aside_live) > TRACK_CAP: _aside_live.clear()
+    n = _aside_live[(label, root)] = _aside_live.get((label, root), 0) + 1
+    if n <= _SUMMARY_CAP: return False
+    record_fold("a", label, root, src.rsplit("/", 1)[0], "", False)
+    if n == _SUMMARY_CAP + 1 and not QUIET:
+        flush_deletes()
+        mdm_header()
+        out("C\t# … more moved to %s, not repeated live%s%s" % (inert_word(mdm_rewrite(root)), _app_suffix(label),
+                                                              "   ⚠ system scope" if system_scope(src) else ""))
+    return True
 
 # ============================================================================
 # --debug
@@ -5340,7 +6788,7 @@ def debug_dump(d):
     if not DEBUG: return
     ev = _node(d, "event")
     if not isinstance(ev.get("exec"), dict):
-        for _k in ("unlink", "rename", "clone", "link", "setmode", "setowner", "setflags", "setacl", "deleteextattr", "open", "tcc_modify", "btm_launch_item_add", "btm_launch_item_remove"):
+        for _k in ("unlink", "rename", "clone", "link", "setmode", "setowner", "setflags", "setacl", "deleteextattr", "open", "close", "tcc_modify", "btm_launch_item_add", "btm_launch_item_remove"):
             if isinstance(ev.get(_k), dict):
                 if _dbg_file.get(_k, 0) >= 2: return
                 _dbg_file[_k] = _dbg_file.get(_k, 0) + 1
@@ -5391,6 +6839,14 @@ def _on_term(signum, frame):
     global _stopping
     if _stopping: return
     _stopping = True
+    if _recovering:
+        # Mid-recovery: no end marker, nothing removed; the untouched accumulator is recovered by the next launch.
+        try:
+            if _rep_outf.fd is not None:
+                os.close(_rep_outf.fd)
+                os.unlink(_rep_outf.tmp, dir_fd=_rep_outf.dfd)
+        except Exception: pass
+        os._exit(0)
     try: flush_deletes()
     except Exception: pass
     # Reader gone mid-render: quiet, and the accumulator stays for the next --report.
@@ -5400,7 +6856,324 @@ def _on_term(signum, frame):
 try: signal.signal(signal.SIGTERM, _on_term)
 except Exception: pass
 
-recover_report()   # print any report left unrendered by a previous reboot
+# ============================================================================
+# EVENT HANDLERS
+# ============================================================================
+def handle_open(flabel, src, body, _fvia, _fact):
+    # Which files the app read: what a readdir cannot give. The filtering after a readdir is invisible; the file then opened reveals the target.
+    if not src: return
+    if not SHOW_NOISE:
+        # A directory open is the readdir already shown, not a file read; `.app` and other bundles are opened whole.
+        if open_is_dir(body): return
+        if open_is_exec(body): return
+        if src.endswith(".app") or ".app/" in src: return
+        if transient(src): return
+        if any(x in src for x in _CODE_BUNDLES): return
+        if src.endswith((".dylib", ".so")) or "/usr/lib/" in src: return
+        if src.startswith("/dev/") or any(p in src for p in _OPEN_NOISE): return
+        _sp = APP_SCAN_NOISE.get(flabel)
+        if _sp and any(p in src for p in _sp): return
+        if any(src == d or src.startswith(d + "/") for d in _SCAN_NOISE_DIRS): return
+    flush_deletes()
+    emit_file(flabel, "opened", src, via=_fvia, actor=_fact)
+
+def handle_readdir(flabel, src, _fvia, _fact):
+    if not src: return
+    if not SHOW_NOISE and transient(src): return
+    # Enumerating a code bundle is the loader or a plugin scan: nothing to reproduce.
+    if not SHOW_NOISE and any(x in src for x in _CODE_BUNDLES): return
+    if not SHOW_NOISE and ".app/" in src: return
+    # An app inventorying its own data is housekeeping; a scan of a tool directory (/usr/bin, /sbin…) is locating a binary.
+    if not SHOW_NOISE:
+        _sp = APP_SCAN_NOISE.get(flabel)
+        if _sp and any(p in src for p in _sp):
+            debug_filtered("ls -la %s (app-scan)" % src)
+            return
+        if any(src == d or src.startswith(d + "/") for d in _SCAN_NOISE_DIRS):
+            debug_filtered("ls -la %s (tool-dir)" % src)
+            return
+    if not SHOW_NOISE:
+        # A tree walk lists every level: one act, so only the top of the descent is reported.
+        _now = time.time()
+        if src in listed_dirs and _now - listed_dirs[src] < 300.0: return
+        _anc, _under = src, False
+        while "/" in _anc and _anc != "/":
+            _anc = _anc.rsplit("/", 1)[0]
+            if _anc in listed_dirs and _now - listed_dirs[_anc] < 10.0:
+                _under = True; break
+        if _under:
+            listed_dirs[src] = _now
+            return
+        listed_dirs[src] = _now
+        if len(listed_dirs) > TRACK_CAP: listed_dirs.clear()
+    flush_deletes()
+    emit_file(flabel, "listed", src, via=_fvia, actor=_fact)
+
+def handle_perm(kind, flabel, body, _fvia, _fact):
+    _pc = perm_change(kind, body)
+    if not _pc: return
+    # A pty is session plumbing; its number never replays. Serial devices (/dev/tty.usbserial-…) are not matched.
+    if not SHOW_NOISE and re.match(r"/dev/(ttys[0-9]+|[pt]ty[p-w][0-9a-f]|ptmx)$", _pc[2] or ""):
+        debug_filtered("%s (tty)" % _pc[0])
+        return
+    if not SHOW_NOISE and not (_pc[1] or system_scope(_pc[2])
+                               or is_persistence(_pc[2])):
+        debug_filtered("%s (self-permission)" % _pc[0])
+        return
+    if not SHOW_NOISE and transient(_pc[2]): return
+    # Mode, owner or flags inside a temp folder (a rollback copy): scratch. A setuid bit still shows.
+    _pm = body.get("mode") & _S_PERM if kind == "setmode" else 0
+    if not SHOW_NOISE and _pc[2].startswith(_WRITE_TEMP_DIRS) and not _pm & 0o7000:
+        debug_filtered("%s (temp folder)" % _pc[0])
+        return
+    if not SHOW_NOISE and covered_by_perm(flabel, _pc[2], time.time()): return
+    if kind == "setmode" and mode_fold(flabel, _pc[2], _pm): return
+    # cp's own mode on the file it just copied is part of the copy, not a chmod to replay.
+    if (not SHOW_NOISE and kind == "setmode" and not _pc[1] and _fvia in _COPIERS
+            and covered_by_copy(flabel, _pc[2], time.time())): return
+    flush_deletes()
+    emit_perm(flabel, _pc[0], _pc[1], _pc[2], kind, via=_fvia, actor=_fact)
+
+def handle_deleteextattr(flabel, body, _fvia, _fact):
+    _xc = xattr_change(body)
+    if not _xc: return
+    _xcmd, _xpath, _xname = _xc
+    # System bookkeeping, never worth reproducing; `-v` lifts it like every noise rule.
+    if not SHOW_NOISE and _xname in _XATTR_NOISE:
+        debug_filtered("%s (bookkeeping attribute)" % _xcmd)
+        return
+    # `xattr -d`/`-c` are not in DESTRUCTIVE (see its removal-tools comment), so an API deleteextattr never meets --destructive-only's bar alone.
+    if DESTRUCTIVE_ONLY and not (system_scope(_xpath) or is_persistence(_xpath)):
+        return
+    if not SHOW_NOISE and transient(_xpath): return
+    flush_deletes()
+    emit_xattr(flabel, _xcmd, _xpath, _xname, via=_fvia, actor=_fact)
+
+def handle_copy_move_unlink(kind, flabel, src, body, _fvia, _fact, proc, _ppid):
+    if not src: return
+    dst = (rename_dest(body) if kind == "rename"
+           else copy_dest(body) if kind in _COPY_KINDS else "")
+    _installs = is_persistence(dst)
+    # A save is a temp renamed onto its name in one directory, or the old file moved aside to a temp first;
+    # over a file the user cannot write (/etc/hosts) it is an act.
+    _swap = atomic_write(src, dst) and (temp_name(src, dst) or temp_name(dst, src))
+    _keep = _installs or system_scope(dst)
+    if not SHOW_NOISE and transient(src) and not _keep: return
+    if kind in _COPY_KINDS:
+        # A copy with no readable destination reproduces nothing, and the destination decides persistence: dropped.
+        if not dst: return
+        if not SHOW_NOISE and covered_by_copy(flabel, dst, time.time()): return
+        # Symmetric with rename: a same-directory copy from a temp name is churn.
+        if not SHOW_NOISE and _swap and not _keep: return
+        flush_deletes()
+        emit_file(flabel, "linked" if kind == "link" else "copied",
+                  src, dst, via=_fvia, actor=_fact)
+    elif kind == "rename":
+        # Symmetric with the copy guard: no readable destination reproduces nothing and drops the `⚠ persistence` mark.
+        if not dst:
+            if not _rel_ev: degrade("rename: the destination could not be read")
+            return
+        if not SHOW_NOISE and covered_by_copy(flabel, dst, time.time()): return
+        if not SHOW_NOISE and _swap and not _keep: return
+        if aside_over_cap(flabel, src, dst): return
+        flush_deletes()
+        # The temp is gone and its content was the app's: mv names the swap only. Persistence has its own note.
+        _note = ("%s was replaced by a file the app wrote; mv replays the swap, not its content" % inert_word(dst)
+                 if _swap and system_scope(dst) and not _installs else "")
+        emit_file(flabel, "moved", src, dst, via=_fvia, actor=_fact, note=_note)
+    else:
+        # bash's here-document temp file (sh-thd-N), unlinked by the shell itself: not an act of the app.
+        if (not SHOW_NOISE and re.match(r"(/private)?/(var/tmp|tmp|var/folders/[^/]+/[^/]+/T)/sh-thd[-.][A-Za-z0-9]+$", src)
+                and re.search(r"/(bash|sh|zsh|dash|ksh)$", exe_path(proc) or "")):
+            debug_filtered("rm %s (heredoc temp)" % src)
+            return
+        handle_delete(flabel, src, _fvia, _fact, unlink_is_leaf(body), _ppid)
+
+def handle_file_event(ev, proc):
+    kind = None
+    for _k in ("unlink", "rename", "clone", "link", "setmode", "setowner", "setflags", "setacl", "deleteextattr", "readdir", "open", "close"):
+        if isinstance(ev.get(_k), dict): kind = _k; break
+    if kind is None:
+        degrade("an event type this version does not recognise: %s"
+                % ", ".join(sorted(k for k in ev if isinstance(ev.get(k), dict))[:3] or ["?"]))
+        return
+    if DESTRUCTIVE_ONLY and kind in ("readdir", "open"): return
+    if kind == "readdir" and not WATCH_READS: return
+    if kind == "open" and not WATCH_OPENS: return
+    if kind in _WRITE_KINDS and not WATCH_FILES: return
+    if kind == "close":
+        if not WATCH_WRITES: return
+        _cb = ev["close"]
+        _wmod = _cb.get("modified") is True
+        _wmap = _cb.get("was_mapped_writable") is True
+        if not (_wmod or _wmap): return
+        _wpath = any_path(_cb.get("target"))
+        _wnoise = bool(_wpath) and not SHOW_NOISE and write_noise(_wpath)
+        # A save through a temp directory is renamed to its real place: only there is it kept, as pending.
+        if _wnoise and not _wpath.startswith(_WRITE_TEMP_DIRS): return
+    elif (_wr_index or _wr_pending) and kind in ("unlink", "rename"):
+        write_follow(kind, ev[kind])
+    _apid = proc_pid(proc)
+    try: _ppid = int(proc.get("ppid")) if proc.get("ppid") is not None else None
+    except Exception: _ppid = None
+    _rtok = proc.get("responsible_audit_token")
+    _rpid = audit_pid(_rtok) if _rtok is not None else None
+    flabel = None
+    for pp in (_apid, _ppid, _rpid):
+        if pp is not None and pp in tracked: flabel = tracked[pp]; break
+    if flabel is None: flabel = resolve_app(proc)
+    if flabel is None:
+        # No third-party actor, but an install is reported on what it is (persistence_actor()).
+        flabel = persistence_actor(ev, kind, proc)
+    if flabel is None: return
+    # Who did it: the app's own image (no annotation), or a tool/helper it ran (lsregister, a privileged helper, a shell).
+    _fact = proc_actor(proc)
+    _fvia = exe_path(proc)
+    # An Apple XPC service reading for the app is the system's UI (a file dialog listing), not the app looking around.
+    if (not SHOW_NOISE and kind in ("readdir", "open")
+            and is_platform(proc) and ".xpc/Contents/MacOS/" in _fvia):
+        debug_filtered("ls -la %s (system-xpc)" % (any_path(ev[kind].get("target")) or "?"))
+        return
+    _fvia = _fvia.rsplit("/", 1)[-1] if _fvia and ".app/Contents/MacOS/" not in _fvia else ""
+    if kind == "close":
+        if not _wpath:
+            if not _rel_ev: degrade("close: the path could not be read")
+            return
+        handle_write(flabel, _wpath, _wmod, _fvia, _fact, proc, _wnoise)
+        return
+    # When the actor is the tool the line is written with, the command was already printed.
+    if (not SHOW_NOISE and
+            _fvia == _VERB_TOOL.get("listed" if kind == "readdir" else
+                                    "opened" if kind == "open" else "")):
+        return
+    body = ev[kind]
+    _src_key = "source" if kind == "rename" or kind in _COPY_KINDS else "target"
+    src = any_path(body.get(_src_key))
+    if not src:
+        for _k in ("target", "source", "file"):
+            if _k == _src_key: continue
+            src = any_path(body.get(_k))
+            if src: break
+    if not src:
+        if not _rel_ev: degrade("%s: the path could not be read" % kind)
+        return
+    if not SHOW_NOISE and kind in ("readdir", "open") and _fvia in _TOOL_SCAN_NOISE:
+        debug_filtered("ls -la %s (tool-walk: %s)" % (src or "?", _fvia))
+        return
+    if kind == "open":
+        handle_open(flabel, src, body, _fvia, _fact)
+        return
+    if kind == "readdir":
+        handle_readdir(flabel, src, _fvia, _fact)
+        return
+    if kind in _PERM_KINDS:
+        handle_perm(kind, flabel, body, _fvia, _fact)
+        return
+    if kind == "deleteextattr":
+        handle_deleteextattr(flabel, body, _fvia, _fact)
+        return
+    handle_copy_move_unlink(kind, flabel, src, body, _fvia, _fact, proc, _ppid)
+
+def handle_exec(ex, proc):
+    # Only a printed exec (or 1 s idle) ends a run of deletions: an unprinted one (mdworker) would cut a wipe mid-run.
+    if del_buf and time.time() - del_buf[-1][3] >= 1.0: flush_deletes()
+    tgt = ex.get("target", {}) or {}
+
+    apid = proc_pid(proc)
+    try: ppid = int(proc.get("ppid")) if proc.get("ppid") is not None else None
+    except Exception: ppid = None
+    rtok = proc.get("responsible_audit_token")
+    rpid = audit_pid(rtok) if rtok is not None else None
+    tpid = proc_pid(tgt)
+    # Without it the new process cannot be tracked: whatever it runs next is lost.
+    if tpid is None:
+        flush_deletes()
+        degrade("exec: the process id could not be read")
+
+    tgt_path = exe_path(tgt)
+    # Read argv before attributing: a shebang script execs its interpreter, so the actor's identity (brew, mackup, an MDM script) is only in there.
+    args = exec_args(ex, tgt)
+    # The script this exec really runs: macOS reports it (`brew list` is image /bin/bash with event.exec.script = /opt/homebrew/bin/brew),
+    # absolute even for `sh ./build.sh`.
+    if "script" in ex:
+        # macOS reports the field, so its answer is final: empty means no script.
+        tgt_script = third_party_script(any_path(ex.get("script")))
+    else:
+        tgt_script = script_image(tgt_path, args)
+
+    seed = resolve_app(tgt, tgt_script)
+    if seed is not None and tpid is not None and tpid not in tracked:
+        track(tpid, seed, proc_actor(tgt)[1])
+
+    label = None
+    inherited = False
+    for pp in (apid, ppid, rpid):
+        if pp is not None and pp in tracked:
+            label = tracked[pp]; inherited = True; break
+    # Not yet tracked, but the ACTING process identifies itself (an app's or helper's first command): it is the actor and it CHOSE
+    # this, which separates a command from an actor starting.
+    if label is None:
+        _actor = resolve_app(proc)
+        if _actor is not None:
+            label = _actor; inherited = True
+    if label is None: label = seed
+    if label is None:
+        if DEBUG: flush_deletes()
+        debug_unattributed(tgt, args)
+        return
+
+    # Skip the app/helper's own image before propagating, or its launcher (launchd) would be tracked and pollute attribution.
+    if not tgt_path: return
+    if is_app_image(tgt, inherited, tgt_script):
+        # An app starting is not a command, but silence would hide an app that never shells out from one Culprit cannot see.
+        _who = seed if seed is not None else label
+        if not DESTRUCTIVE_ONLY and not ONLY_CMDS_SET and _who not in seen_apps:
+            seen_apps.add(_who)
+            flush_deletes()
+            out("C\t# %s started (pid %s)" % (inert_word(_who), tpid if tpid is not None else "?"))
+        return
+
+    for pp in ((tpid,) if is_cli_launch(tgt_path, tgt_script) else (tpid, apid)):
+        if pp is not None:
+            track(pp, label, proc_actor(tgt if pp == tpid else proc)[1])
+
+    _ep, _ea, _epl = effective(tgt_path, args)
+    if ONLY_CMDS_SET:
+        # An explicitly named command is shown even when the noise list would hide it.
+        if judged(_ep, _ea)[0].rsplit("/", 1)[-1] not in ONLY_CMDS_SET: return
+    elif not SHOW_NOISE:
+        _why = noise_reason(tgt_path, args, label)
+        if _why:
+            # --debug: say what was dropped and why; the command shown is the effective one (a shell-out's payload).
+            if DEBUG:
+                flush_deletes()
+                # Quoted like the real output: joined raw, `cut -d' ' -f1` would read `cut -d  -f1`.
+                _fcmd = _epl if _epl else (
+                    " ".join(shq(a) for a in _ea) if _ea else tgt_path)
+                debug_filtered("%s (%s)" % (_fcmd, _why))
+            return
+    # An install that makes the machine come back (launch item, helper, /etc re-exec) changes it for good: kept like a removal.
+    if DESTRUCTIVE_ONLY and not (destructive_stage(_ea) or activation_stage(_ea, _ep)): return
+    # The executable alone carries no marks: say the line is short of its arguments.
+    flush_deletes()
+    if not args: degrade("exec: the arguments could not be read")
+    # Only a PrivilegedHelperTools binary is genuinely root; claiming it for Application Support would be a guess.
+    emit(label, tgt_path, args, _PRIVILEGED_DIR in exe_path(proc),
+         any_path(ex.get("cwd")), tpid, proc_actor(tgt)[1])
+
+try: recover_report()   # print any report left unrendered by a previous reboot
+except BrokenPipeError:
+    os._exit(0)   # the reader left: the accumulator is fine and stays for the next run
+except Exception:
+    # An accumulator the renderer cannot read must not stop the parser, nor poison every later run.
+    _recovering = False
+    try:
+        os.rename(REPORT_FILE, "%s.unreadable.%d" % (REPORT_FILE, int(time.time())))
+        rep_out("# WARNING: the accumulator at %s could not be rendered; it was moved aside as %s.unreadable.*"
+                % (inert_word(REPORT_FILE), inert_word(REPORT_FILE)))
+    except Exception: pass
+# A recovered --pkg-draft run keeps its own start, for the draft's born-since sweep.
+if PKG_DRAFT: _rep_write("S\t%.3f\n" % _T0)
 _live = False
 _parser_errors = set()   # exception types already reported (capped at 64)
 while True:
@@ -5412,13 +7185,18 @@ while True:
         # First event: proof the ES client is connected (`# watcher started` is written before eslogger speaks).
         _live = True
         raw_out("R\t# Culprit: capture is LIVE — eslogger is streaming, you can start the app now")
+    if (_CLOSE_FAST and '"event":{"close":{' in line and '"modified":false' in line
+            and '"was_mapped_writable":false' in line): continue
     # One event is one unit of work: an exception loses THIS event and nothing else.
     try:
         try:
             d = json.loads(line)
         except Exception:
-            # Silent by design: eslogger's stream carries non-JSON noise.
+            # Non-JSON noise is silent by design; an event torn or split in transit is a lost event.
+            if line.startswith("{"): degrade("unreadable event line")
             continue
+        note_seq(d)
+        _rel_ev = False
         _EV_T = ev_time_iso(d)
         # isinstance: valid JSON need not be an object (a list has no `.get`).
         if _schema is None and isinstance(d, dict):
@@ -5452,259 +7230,19 @@ while True:
                 handle_btm_launch_item(ev.get("btm_launch_item_remove"), "remove", proc)
                 continue
             if not (WATCH_FILES or WATCH_READS or WATCH_OPENS): continue
-            kind = None
-            for _k in ("unlink", "rename", "clone", "link", "setmode", "setowner", "setflags", "setacl", "deleteextattr", "readdir", "open"):
-                if isinstance(ev.get(_k), dict): kind = _k; break
-            if kind is None:
-                degrade("an event type this version does not recognise: %s"
-                        % ", ".join(sorted(k for k in ev if isinstance(ev.get(k), dict))[:3] or ["?"]))
-                continue
-            if DESTRUCTIVE_ONLY and kind in ("readdir", "open"): continue
-            if kind == "readdir" and not WATCH_READS: continue
-            if kind == "open" and not WATCH_OPENS: continue
-            if kind in _WRITE_KINDS and not WATCH_FILES: continue
-            _apid = proc_pid(proc)
-            try: _ppid = int(proc.get("ppid")) if proc.get("ppid") is not None else None
-            except Exception: _ppid = None
-            _rtok = proc.get("responsible_audit_token")
-            _rpid = audit_pid(_rtok) if _rtok is not None else None
-            flabel = None
-            for pp in (_apid, _ppid, _rpid):
-                if pp is not None and pp in tracked: flabel = tracked[pp]; break
-            if flabel is None: flabel = resolve_app(proc)
-            if flabel is None:
-                # No third-party actor, but an install is reported on what it is (persistence_actor()).
-                flabel = persistence_actor(ev, kind, proc)
-            if flabel is None: continue
-            # Who did it: the app's own image (no annotation), or a tool/helper it ran (lsregister, a privileged helper, a shell).
-            _fact = proc_actor(proc)
-            _fvia = exe_path(proc)
-            # An Apple XPC service reading for the app is the system's UI (a file dialog listing), not the app looking around.
-            if (not SHOW_NOISE and kind in ("readdir", "open")
-                    and is_platform(proc) and ".xpc/Contents/MacOS/" in _fvia):
-                debug_filtered("ls -la %s (system-xpc)" % (any_path(ev[kind].get("target")) or "?"))
-                continue
-            _fvia = _fvia.rsplit("/", 1)[-1] if _fvia and ".app/Contents/MacOS/" not in _fvia else ""
-            # When the actor is the tool the line is written with, the command was already printed.
-            if (not SHOW_NOISE and
-                    _fvia == _VERB_TOOL.get("listed" if kind == "readdir" else
-                                            "opened" if kind == "open" else "")):
-                continue
-            body = ev[kind]
-            _src_key = "source" if kind == "rename" or kind in _COPY_KINDS else "target"
-            src = any_path(body.get(_src_key))
-            if not src:
-                for _k in ("target", "source", "file"):
-                    if _k == _src_key: continue
-                    src = any_path(body.get(_k))
-                    if src: break
-            if not src:
-                degrade("%s: the path could not be read" % kind)
-                continue
-            if not SHOW_NOISE and kind in ("readdir", "open") and _fvia in _TOOL_SCAN_NOISE:
-                debug_filtered("ls -la %s (tool-walk: %s)" % (src or "?", _fvia))
-                continue
-            if kind == "open":
-                # Which files the app read: what a readdir cannot give. The filtering after a readdir is invisible; the file then opened reveals the target.
-                if not src: continue
-                if not SHOW_NOISE:
-                    # A directory open is the readdir already shown, not a file read; `.app` and other bundles are opened whole.
-                    if open_is_dir(body): continue
-                    if open_is_exec(body): continue
-                    if src.endswith(".app") or ".app/" in src: continue
-                    if transient(src): continue
-                    if any(x in src for x in _CODE_BUNDLES): continue
-                    if src.endswith((".dylib", ".so")) or "/usr/lib/" in src: continue
-                    if src.startswith("/dev/") or any(p in src for p in _OPEN_NOISE): continue
-                    _sp = APP_SCAN_NOISE.get(flabel)
-                    if _sp and any(p in src for p in _sp): continue
-                    if any(src == d or src.startswith(d + "/") for d in _SCAN_NOISE_DIRS): continue
-                flush_deletes()
-                emit_file(flabel, "opened", src, via=_fvia, actor=_fact)
-                continue
-            if kind == "readdir":
-                if not src: continue
-                if not SHOW_NOISE and transient(src): continue
-                # Enumerating a code bundle is the loader or a plugin scan: nothing to reproduce.
-                if not SHOW_NOISE and any(x in src for x in _CODE_BUNDLES): continue
-                if not SHOW_NOISE and ".app/" in src: continue
-                # An app inventorying its own data is housekeeping; a scan of a tool directory (/usr/bin, /sbin…) is locating a binary.
-                if not SHOW_NOISE:
-                    _sp = APP_SCAN_NOISE.get(flabel)
-                    if _sp and any(p in src for p in _sp):
-                        debug_filtered("ls -la %s (app-scan)" % src)
-                        continue
-                    if any(src == d or src.startswith(d + "/") for d in _SCAN_NOISE_DIRS):
-                        debug_filtered("ls -la %s (tool-dir)" % src)
-                        continue
-                if not SHOW_NOISE:
-                    # A tree walk lists every level: one act, so only the top of the descent is reported.
-                    _now = time.time()
-                    if src in listed_dirs and _now - listed_dirs[src] < 300.0: continue
-                    _anc, _under = src, False
-                    while "/" in _anc and _anc != "/":
-                        _anc = _anc.rsplit("/", 1)[0]
-                        if _anc in listed_dirs and _now - listed_dirs[_anc] < 10.0:
-                            _under = True; break
-                    if _under:
-                        listed_dirs[src] = _now
-                        continue
-                    listed_dirs[src] = _now
-                    if len(listed_dirs) > TRACK_CAP: listed_dirs.clear()
-                flush_deletes()
-                emit_file(flabel, "listed", src, via=_fvia, actor=_fact)
-                continue
-            if kind in _PERM_KINDS:
-                _pc = perm_change(kind, body)
-                if not _pc: continue
-                # A pty is session plumbing; its number never replays. Serial devices (/dev/tty.usbserial-…) are not matched.
-                if not SHOW_NOISE and re.match(r"/dev/(ttys[0-9]+|[pt]ty[p-w][0-9a-f]|ptmx)$", _pc[2] or ""):
-                    debug_filtered("%s (tty)" % _pc[0])
-                    continue
-                if not SHOW_NOISE and not (_pc[1] or system_scope(_pc[2])
-                                           or is_persistence(_pc[2])):
-                    debug_filtered("%s (self-permission)" % _pc[0])
-                    continue
-                if not SHOW_NOISE and transient(_pc[2]): continue
-                if not SHOW_NOISE and covered_by_perm(flabel, _pc[2], time.time()): continue
-                flush_deletes()
-                emit_perm(flabel, _pc[0], _pc[1], _pc[2], kind, via=_fvia, actor=_fact)
-                continue
-            if kind == "deleteextattr":
-                _xc = xattr_change(body)
-                if not _xc: continue
-                _xcmd, _xpath, _xname = _xc
-                # System bookkeeping, never worth reproducing; `-v` lifts it like every noise rule.
-                if not SHOW_NOISE and _xname in _XATTR_NOISE:
-                    debug_filtered("%s (bookkeeping attribute)" % _xcmd)
-                    continue
-                # `xattr -d`/`-c` are not in DESTRUCTIVE (see its removal-tools comment), so an API deleteextattr never meets --destructive-only's bar alone.
-                if DESTRUCTIVE_ONLY and not (system_scope(_xpath) or is_persistence(_xpath)):
-                    continue
-                if not SHOW_NOISE and transient(_xpath): continue
-                flush_deletes()
-                emit_xattr(flabel, _xcmd, _xpath, _xname, via=_fvia, actor=_fact)
-                continue
-            if not src: continue
-            dst = (rename_dest(body) if kind == "rename"
-                   else copy_dest(body) if kind in _COPY_KINDS else "")
-            _installs = is_persistence(dst)
-            # A save is a temp renamed onto its name in one directory, or the old file moved aside to a temp first;
-            # over a file the user cannot write (/etc/hosts) it is an act.
-            _swap = atomic_write(src, dst) and (temp_name(src, dst) or temp_name(dst, src))
-            _keep = _installs or (atomic_write(src, dst) and system_scope(dst))
-            if not SHOW_NOISE and transient(src) and not _keep: continue
-            if kind in _COPY_KINDS:
-                # A copy with no readable destination reproduces nothing, and the destination decides persistence: dropped.
-                if not dst: continue
-                if not SHOW_NOISE and covered_by_copy(flabel, dst, time.time()): continue
-                # Symmetric with rename: a same-directory copy from a temp name is churn.
-                if not SHOW_NOISE and _swap and not _keep: continue
-                flush_deletes()
-                emit_file(flabel, "linked" if kind == "link" else "copied",
-                          src, dst, via=_fvia, actor=_fact)
-            elif kind == "rename":
-                # Symmetric with the copy guard: no readable destination reproduces nothing and drops the `⚠ persistence` mark.
-                if not dst:
-                    degrade("rename: the destination could not be read")
-                    continue
-                if not SHOW_NOISE and covered_by_copy(flabel, dst, time.time()): continue
-                if not SHOW_NOISE and _swap and not _keep: continue
-                flush_deletes()
-                # The temp is gone and its content was the app's: mv names the swap only. Persistence has its own note.
-                _note = ("%s was replaced by a file the app wrote; mv replays the swap, not its content" % inert_word(dst)
-                         if _swap and system_scope(dst) and not _installs else "")
-                emit_file(flabel, "moved", src, dst, via=_fvia, actor=_fact, note=_note)
-            else:
-                # bash's here-document temp file (sh-thd-N), unlinked by the shell itself: not an act of the app.
-                if (not SHOW_NOISE and re.match(r"(/private)?/(var/tmp|tmp|var/folders/[^/]+/[^/]+/T)/sh-thd[-.][A-Za-z0-9]+$", src)
-                        and re.search(r"/(bash|sh|zsh|dash|ksh)$", exe_path(proc) or "")):
-                    debug_filtered("rm %s (heredoc temp)" % src)
-                    continue
-                handle_delete(flabel, src, _fvia, _fact, unlink_is_leaf(body), _ppid)
+            handle_file_event(ev, proc)
             continue
 
-        # An exec ends any run of syscall deletions: flush it first so the folded `rm -rf <tree>` prints right before this.
-        flush_deletes()
-        tgt = ex.get("target", {}) or {}
-
-        apid = proc_pid(proc)
-        try: ppid = int(proc.get("ppid")) if proc.get("ppid") is not None else None
-        except Exception: ppid = None
-        rtok = proc.get("responsible_audit_token")
-        rpid = audit_pid(rtok) if rtok is not None else None
-        tpid = proc_pid(tgt)
-
-        tgt_path = exe_path(tgt)
-        # Read argv before attributing: a shebang script execs its interpreter, so the actor's identity (brew, mackup, an MDM script) is only in there.
-        args = exec_args(ex, tgt)
-        # The script this exec really runs: macOS reports it (`brew list` is image /bin/bash with event.exec.script = /opt/homebrew/bin/brew),
-        # absolute even for `sh ./build.sh`.
-        if "script" in ex:
-            # macOS reports the field, so its answer is final: empty means no script.
-            tgt_script = third_party_script(any_path(ex.get("script")))
-        else:
-            tgt_script = script_image(tgt_path, args)
-
-        seed = resolve_app(tgt, tgt_script)
-        if seed is not None and tpid is not None and tpid not in tracked:
-            track(tpid, seed, proc_actor(tgt)[1])
-
-        label = None
-        inherited = False
-        for pp in (apid, ppid, rpid):
-            if pp is not None and pp in tracked:
-                label = tracked[pp]; inherited = True; break
-        # Not yet tracked, but the ACTING process identifies itself (an app's or helper's first command): it is the actor and it CHOSE
-        # this, which separates a command from an actor starting.
-        if label is None:
-            _actor = resolve_app(proc)
-            if _actor is not None:
-                label = _actor; inherited = True
-        if label is None: label = seed
-        if label is None:
-            debug_unattributed(tgt, args)
-            continue
-
-        # Skip the app/helper's own image before propagating, or its launcher (launchd) would be tracked and pollute attribution.
-        if not tgt_path: continue
-        if is_app_image(tgt, inherited, tgt_script):
-            # An app starting is not a command, but silence would hide an app that never shells out from one Culprit cannot see.
-            _who = seed if seed is not None else label
-            if not DESTRUCTIVE_ONLY and not ONLY_CMDS_SET and _who not in seen_apps:
-                seen_apps.add(_who)
-                out("C\t# %s started (pid %s)" % (inert_word(_who), tpid if tpid is not None else "?"))
-            continue
-
-        for pp in ((tpid,) if is_cli_launch(tgt_path, tgt_script) else (tpid, apid)):
-            if pp is not None:
-                track(pp, label, proc_actor(tgt if pp == tpid else proc)[1])
-
-        _ep, _ea, _epl = effective(tgt_path, args)
-        if ONLY_CMDS_SET:
-            # An explicitly named command is shown even when the noise list would hide it.
-            if judged(_ep, _ea)[0].rsplit("/", 1)[-1] not in ONLY_CMDS_SET: continue
-        elif not SHOW_NOISE:
-            _why = noise_reason(tgt_path, args, label)
-            if _why:
-                # --debug: say what was dropped and why; the command shown is the effective one (a shell-out's payload).
-                if DEBUG:
-                    # Quoted like the real output: joined raw, `cut -d' ' -f1` would read `cut -d  -f1`.
-                    _fcmd = _epl if _epl else (
-                        " ".join(shq(a) for a in _ea) if _ea else tgt_path)
-                    debug_filtered("%s (%s)" % (_fcmd, _why))
-                continue
-        # An install that makes the machine come back (launch item, helper, /etc re-exec) changes it for good: kept like a removal.
-        if DESTRUCTIVE_ONLY and not (destructive_stage(_ea) or activation_stage(_ea, _ep)): continue
-        # Only a PrivilegedHelperTools binary is genuinely root; claiming it for Application Support would be a guess.
-        emit(label, tgt_path, args, _PRIVILEGED_DIR in exe_path(proc),
-             any_path(ex.get("cwd")), tpid, proc_actor(tgt)[1])
+        handle_exec(ex, proc)
     except BrokenPipeError:
         # The watcher is gone (its stdout's reader left): nothing more can be shown.
         os._exit(0)
     except Exception as _exc:
         # Exception, not BaseException, so SIGTERM's own exit and a KeyboardInterrupt still stop the parser.
         _pk = type(_exc).__name__
+        # Counted for the log and the report footer: stderr alone reaches neither.
+        try: degrade("parser error: %s" % _pk)
+        except BrokenPipeError: os._exit(0)
         if _pk not in _parser_errors and len(_parser_errors) < 64:
             _parser_errors.add(_pk)
             _pe = "%s: %s" % (_pk, str(_exc)[:160])
@@ -5720,21 +7258,21 @@ try:
 except BrokenPipeError:
     os._exit(0)   # as in _on_term
 PY
+# ---- end of the Python parser
 
 # Parser argv, in order: debug, all-mode, destructive-only, show-noise, excludes-csv, cmd-filter, watch-files, watch-reads,
 # watch-opens, then one argument per target (label\tteam\tbundle\thelpers\tcli).
 typeset -a _PARSER_ARGS
-_PARSER_ARGS=(
-  "$([ "$DEBUG" = true ] && echo 1 || echo 0)"
-  "$([ "$ALL_MODE" = true ] && echo 1 || echo 0)"
-  "$([ "$DESTRUCTIVE_ONLY" = true ] && echo 1 || echo 0)"
-  "$([ "$SHOW_NOISE" = true ] && echo 1 || echo 0)"
-  "${_EXCLUDES_CSV}"
-  "${CMD_FILTER}"
-  "$([ "$WATCH_FILES" = true ] && echo 1 || echo 0)"
-  "$([ "$WATCH_READS" = true ] && echo 1 || echo 0)"
-  "$([ "$WATCH_OPENS" = true ] && echo 1 || echo 0)"
-)
+_arg_flag() { if [ "$1" = true ]; then _PARSER_ARGS+=(1); else _PARSER_ARGS+=(0); fi; }
+_PARSER_ARGS=()
+_arg_flag "$DEBUG"
+_arg_flag "$ALL_MODE"
+_arg_flag "$DESTRUCTIVE_ONLY"
+_arg_flag "$SHOW_NOISE"
+_PARSER_ARGS+=("${_EXCLUDES_CSV}" "${CMD_FILTER}")
+_arg_flag "$WATCH_FILES"
+_arg_flag "$WATCH_READS"
+_arg_flag "$WATCH_OPENS"
 for _t in "${TARGET_APPS[@]}"; do
   _lbl="${_t%%|*}"; _rest="${_t#*|}"
   _team="${_rest%%|*}"; _rest="${_rest#*|}"
@@ -5746,19 +7284,20 @@ for _t in "${TARGET_APPS[@]}"; do
 done
 
 # ---------------------------------------
-# The watcher
+# THE WATCHER
 # ---------------------------------------
 cmd_watch() {
   trap '' INT HUP
   trap - PIPE
   # Keep eslogger's stderr: a refused ES client (too many clients, revoked entitlement) looks the same from here.
-  local _errf="$CULPRIT_TMPDIR/eslogger.err"
+  local _errf="$CULPRIT_TMPDIR/eslogger.err" _ps=""
   # `cat` keeps draining if logger dies: a dead reader would SIGPIPE the watcher.
   exec {_SYSLOG_FD}> >({ /usr/bin/logger -t "culprit" 2>/dev/null; /bin/cat > /dev/null; }) || unset _SYSLOG_FD
   # eslogger line-buffers on a pipe; the parser reads with readline() (-u) so sparse events are not stuck. --format json is pinned:
   # eslogger documents it only as "default: json".
+  export CULPRIT_T0="$EPOCHREALTIME"
   /usr/bin/eslogger --format json "${EVENT_TYPES[@]}" 2>"$_errf" \
-    | "$PYTHON3_BIN" -I -u "$PARSER" "${_PARSER_ARGS[@]}" \
+    | "$PYTHON3_BIN" -I -S -u "$PARSER" "${_PARSER_ARGS[@]}" \
     | { while IFS=$'\t' read -r _k _v; do
         [ -n "$_k" ] || continue
         case "$_k" in
@@ -5766,13 +7305,18 @@ cmd_watch() {
           D) log_line "Cmd: # DEBUG: $_v" ;;
           R) log_line "Cmd: $_v"
              : > "$CULPRIT_TMPDIR/live" 2>/dev/null || true
-             # Tell a detaching parent the same (see the handshake there). Validated at startup (_detach_ready_ok); `>>` so it never truncates.
-             [ -n "${CULPRIT_DETACH_READY:-}" ] && \
+             # Tell a detaching parent the same (see the handshake there). Validated again here: a parent that gave up removed the
+             # folder, which anyone may recreate. `>>` so it never truncates.
+             [ -n "${CULPRIT_DETACH_READY:-}" ] && _detach_ready_ok "$CULPRIT_DETACH_READY" && \
                { : >> "$CULPRIT_DETACH_READY"; } 2>/dev/null || true ;;
         esac
       done
       # The parser's last line is forwarded: _shutdown may now reap the pipeline.
-      { : > "$CULPRIT_TMPDIR/drained"; } 2>/dev/null || true; } || true
+      { : > "$CULPRIT_TMPDIR/drained"; } 2>/dev/null || true
+      # A parser that died would leave eslogger running until its next write.
+      _reap_pipeline; } || _ps="${pipestatus[*]}"
+  # For the main shell, which tells a parser that died from an eslogger that exited.
+  print -r -- "${_ps:-0 0 0}" > "$CULPRIT_TMPDIR/pipestatus" 2>/dev/null || true
   if [ -s "$_errf" ]; then
     # Marker for the main shell: a refused ES client kills the watcher at once.
     : > "$CULPRIT_TMPDIR/eslogger.stderr" 2>/dev/null || true
@@ -5782,9 +7326,9 @@ cmd_watch() {
   fi
 }
 
-# ============================================================================
+# ---------------------------------------
 # MAIN
-# ============================================================================
+# ---------------------------------------
 if [ "$ALL_MODE" = "true" ]; then
   _apps_summary="ALL third-party apps and tools"
 else
@@ -5799,8 +7343,10 @@ _scope_summary="commands"
 [ "$WATCH_FILES" = "true" ] && _scope_summary="commands + deletions, moves, copies and permission changes"
 [ "$WATCH_READS" = "true" ] && _scope_summary="${_scope_summary} + directory scans"
 [ "$WATCH_OPENS" = "true" ] && _scope_summary="${_scope_summary} + file reads"
+[ "$WATCH_WRITES" = "true" ] && _scope_summary="${_scope_summary} + files written"
 [ "$MDM" = "true" ] && _scope_summary="${_scope_summary} (MDM: fleet-portable paths)"
 [ "$REPORT" = "true" ] && _scope_summary="${_scope_summary} — report on stop"
+[ -n "$PKG_DRAFT_OUT" ] && _scope_summary="${_scope_summary} and a pkg draft"
 [ -n "${DURATION:-}" ] && _scope_summary="${_scope_summary} — stopping itself after ${DURATION}s"
 # Marks-only narrows the report, not the subscription: say so in the banner.
 [ "$MARKS_ONLY" = "true" ] && _scope_summary="${_scope_summary} — report: marked lines only"
@@ -5845,7 +7391,7 @@ fi
 
 _fatal() { printf "# culprit: %s\n" "$(_inert "$1")" >&2; exit 1; }
 [ "$(/usr/bin/id -u)" = "0" ] || _fatal "must run as root (sudo) — eslogger needs it."
-[ -x /usr/bin/eslogger ] || _fatal "/usr/bin/eslogger not found — Culprit needs macOS 15 or later."
+[ -x /usr/bin/eslogger ] || _fatal "/usr/bin/eslogger not found — Culprit needs macOS 13 or later."
 [ -n "$PYTHON3_BIN" ] || _fatal "python3 unavailable — run 'xcode-select --install' (or install via Homebrew)."
 # Warns on macOS older than 15 (tested on 15 and later); never exits.
 _os_support_note() {
@@ -5884,7 +7430,7 @@ if [ "$DETACH" = "true" ] && [ -z "${CULPRIT_DETACHED:-}" ]; then
   # closerange: the child must not hold the caller's sockets or terminal fds for the whole run.
   # Through `/bin/zsh -f`, not the file itself: exec'ing it needs +x, and its shebang reads zsh's startup files (a `.zshenv` under
   # $ZDOTDIR or $HOME, run as root); -f reads none. The child re-reads the same argv from the caller's directory, so relative paths resolve.
-  /usr/bin/nohup "$PYTHON3_BIN" -I -c \
+  /usr/bin/nohup "$PYTHON3_BIN" -I -S -c \
     'import os,sys; os.chdir(sys.argv[1]); os.setsid(); os.closerange(3,256); os.execv("/bin/zsh", ["/bin/zsh", "-f"] + sys.argv[2:])' \
     "$_CULPRIT_CWD" "$_CULPRIT_SELF" "$@" >/dev/null 2>"$_detach_err" &
   _detached_pid=$!
@@ -5915,23 +7461,6 @@ if [ "$DETACH" = "true" ] && [ -z "${CULPRIT_DETACHED:-}" ]; then
 fi
 
 _LOG_WANTED="$LOGFILE"
-if [ -n "${CULPRIT_LOGFILE_RESOLVED:-}" ]; then
-  LOGFILE="$CULPRIT_LOGFILE_RESOLVED"
-  _LOG_EXPLICIT=1     # the parent already chose it; the child must not move it
-elif ! LOGFILE="$(_dry_logfile "$LOGFILE")"; then
-  if [ "${_LOG_EXPLICIT:-0}" = 1 ]; then
-    printf '# culprit: cannot write the log at %s — a named log is never moved to\n' "$(_inert "$_LOG_WANTED")" >&2
-    printf '#   /var/log or /tmp behind your back\n' >&2
-  else
-    printf '# culprit: nowhere to write a log — %s is not writable, and /var/log and /tmp\n' "$(_inert "$_LOG_WANTED")" >&2
-    printf '#   already hold a file of that name that Culprit did not write\n' >&2
-  fi
-  printf '#   pick a path of your own:   --log /Users/Shared/culprit-audit.log\n' >&2
-  exit 1
-fi
-# Before prepare_logfile rotates anything: a refused report path stops the run with the previous capture still where it was.
-_report_out_resolve
-_check_pid="${LOGFILE}.pid"
 # The pid alone is not an identity (reboot, pid reuse): the process must also have started no later than the pidfile was written.
 _live_capture() {
   local f="$1" p s m
@@ -5956,27 +7485,63 @@ _refuse_second() {
   printf '#   or give this one its own file:   --log /var/log/culprit-2.log\n' >&2
   exit 1
 }
-_prev_pid=""
+_prev_pid="" _PIDFILE=""
+if [ -n "${CULPRIT_LOGFILE_RESOLVED:-}" ]; then
+  LOGFILE="$CULPRIT_LOGFILE_RESOLVED"
+  _LOG_EXPLICIT=1     # the parent already chose it; the child must not move it
+elif ! LOGFILE="$(_dry_logfile "$LOGFILE")"; then
+  # A probe tripped by a rotation in progress: the run rotating already holds the pidfile (claimed before it moves anything).
+  _log_candidates "$_LOG_WANTED"
+  for LOGFILE in "${reply[@]}"; do
+    _prev_pid=$(_live_capture "${LOGFILE}.pid") && _refuse_second "$_prev_pid"
+  done
+  if [ "${_LOG_EXPLICIT:-0}" = 1 ]; then
+    printf '# culprit: cannot write the log at %s — a named log is never moved to\n' "$(_inert "$_LOG_WANTED")" >&2
+    printf '#   /var/log or /tmp behind your back\n' >&2
+  else
+    printf '# culprit: nowhere to write a log — %s is not writable, and /var/log and /tmp\n' "$(_inert "$_LOG_WANTED")" >&2
+    printf '#   already hold a file of that name that Culprit did not write\n' >&2
+  fi
+  printf '#   pick a path of your own:   --log /Users/Shared/culprit-audit.log\n' >&2
+  exit 1
+fi
+# Before prepare_logfile rotates anything: a refused report path stops the run with the previous capture still where it was.
+_report_out_resolve
+_check_pid="${LOGFILE}.pid"
+# Read BEFORE the liveness check: a rival's pidfile written between the two would otherwise be taken for the stale one.
+_stale_pid="$(/bin/cat "$_check_pid" 2>/dev/null)" || _stale_pid=""
 if _prev_pid=$(_live_capture "$_check_pid"); then
   _refuse_second "$_prev_pid"
 fi
-_prev_pid="$(/bin/cat "$_check_pid" 2>/dev/null)" || _prev_pid=""
-LOGFILE="$(prepare_logfile "$LOGFILE")" || _fatal "could not open a log file at $LOGFILE"
-_open_log_fd || _fatal "could not open the log safely (link, not a plain file, or not ours): $LOGFILE"
-_PIDFILE="${LOGFILE}.pid"
+_prev_pid="$_stale_pid"
+# The pidfile is claimed before the log is rotated or created: a run started alongside meets it, not a log half moved.
 # The log path is guarded; the pidfile beside it in the same world-writable directory is guarded the same way.
-if [ -h "$_PIDFILE" ] || { [ -e "$_PIDFILE" ] && { [ ! -f "$_PIDFILE" ] || [ ! -O "$_PIDFILE" ]; }; }; then
-  printf '# culprit: refusing to write a pidfile that is a link or not ours: %s\n' "$(_inert "$_PIDFILE")" >&2
-  _PIDFILE=""
+if [ -h "$_check_pid" ] || { [ -e "$_check_pid" ] && { [ ! -f "$_check_pid" ] || [ ! -O "$_check_pid" ]; }; }; then
+  printf '# culprit: refusing to write a pidfile that is a link or not ours: %s\n' "$(_inert "$_check_pid")" >&2
 else
-  # Drop only the stale pidfile just read, never a rival's fresh one. Complete file by O_EXCL, then link(2) it in: exactly one starter wins, and a reader never sees it half written.
-  [ -f "$_PIDFILE" ] && [ "$(/bin/cat "$_PIDFILE" 2>/dev/null)" = "$_prev_pid" ] && /bin/rm -f "$_PIDFILE" 2>/dev/null
-  if ! ( umask 077; set -C; printf '%s' "$$" > "${_PIDFILE}.$$" && /bin/ln "${_PIDFILE}.$$" "$_PIDFILE"; _r=$?; /bin/rm -f "${_PIDFILE}.$$"; exit $_r ) 2>/dev/null; then
-    # The loser must not remove the winner's pidfile on exit.
-    _prev_pid=$(_live_capture "$_PIDFILE") && { _PIDFILE=""; _refuse_second "$_prev_pid"; }
-    _PIDFILE=""
+  # Drop only the stale pidfile just read, never a rival's fresh one: renamed (atomic) onto a file of ours, then
+  # read; a rival's that replaced it since goes back.
+  if [ -f "$_check_pid" ] && [ "$(/bin/cat "$_check_pid" 2>/dev/null)" = "$_prev_pid" ] && zmodload zsh/system 2>/dev/null \
+    && sysopen -w -o creat,excl,nofollow -m 600 -u _pfd -- "${_check_pid}.old.$$" 2>/dev/null; then
+    exec {_pfd}>&-
+    /bin/mv -fh "$_check_pid" "${_check_pid}.old.$$" 2>/dev/null \
+      && [ "$(/bin/cat "${_check_pid}.old.$$" 2>/dev/null)" != "$_prev_pid" ] && /bin/link "${_check_pid}.old.$$" "$_check_pid" 2>/dev/null
+    /bin/rm -f "${_check_pid}.old.$$"
+  fi
+  # Complete file by O_EXCL, then link(2) it in: exactly one starter wins, and a reader never sees it half written.
+  # _PIDFILE (removed on exit) only once won: the loser must not remove the winner's.
+  # sysopen O_EXCL|O_NOFOLLOW, not `set -C`: that refuses only an existing regular file, and a planted link to a
+  # FIFO or device would hang the start or be written as root.
+  if ( umask 077; zmodload zsh/system 2>/dev/null && sysopen -w -o creat,excl,nofollow -m 600 -u _pf -- "${_check_pid}.$$" \
+       && print -rn -u $_pf -- "$$" && exec {_pf}>&- && /bin/link "${_check_pid}.$$" "$_check_pid"; _r=$?; /bin/rm -f "${_check_pid}.$$"; exit $_r ) 2>/dev/null; then
+    _PIDFILE="$_check_pid"
+  else
+    _prev_pid=$(_live_capture "$_check_pid") && _refuse_second "$_prev_pid"
   fi
 fi
+# Pinned to the probed path: the pidfile just claimed is beside it.
+LOGFILE="$(_LOG_EXPLICIT=1 prepare_logfile "$LOGFILE")" || _fatal "could not open a log file at $LOGFILE"
+_open_log_fd || _fatal "could not open the log safely (link, not a plain file, or not ours): $LOGFILE"
 _say "# Culprit: logging to %s\n" "$(_inert "$LOGFILE")"
 [ -s "${LOGFILE}.1" ] && _say "# Culprit: previous capture kept as %s.1\n" "$(_inert "$LOGFILE")"
 if [ "$LOGFILE" != "$_LOG_WANTED" ]; then
@@ -5986,6 +7551,8 @@ fi
 [ "$REPORT" = "true" ] && export CULPRIT_REPORT_FILE="${LOGFILE}.report" || export CULPRIT_REPORT_FILE=""
 # --report-file (or its --ndjson default): the parser writes the report there on stop instead of onto the stream.
 export CULPRIT_REPORT_OUT="$REPORT_OUT"
+export CULPRIT_PKG_DRAFT="$PKG_DRAFT_OUT"
+[ -n "$PKG_DRAFT_OUT" ] && _say "# Culprit: pkg draft on stop written to %s\n" "$(_inert "$PKG_DRAFT_OUT")"
 if [ -n "$REPORT_OUT" ]; then
   if [ "$NDJSON" = "true" ]; then
     printf "# Culprit: report on stop written to %s\n" "$(_inert "$REPORT_OUT")" >&2
@@ -5998,7 +7565,7 @@ log_line "Cmd: # Culprit v${SCRIPT_VERSION} (pid $$) — watching: ${_apps_summa
 _LOG_READY=1     # the banner is down; TRAPZERR may write into the log now
 [ "$DEBUG" = true ] && log_line "Cmd: # DEBUG on — dumping the JSON shape of the first 3 events of each kind: plain exec, script exec, file (paste these back to refine field extraction)."
 
-# Traps go up before the watcher is forked: a signal in between would have no handler, and on zsh INT and HUP still run the EXIT trap, which removes CULPRIT_TMPDIR.
+# Traps go up before the watcher is forked: the early ones only clean up, and would leave the watcher running.
 _kill_tree() {
   local _root=$1 _sig="${2:-TERM}" _kid _kids
   [ -n "$_root" ] || return 0
@@ -6006,6 +7573,12 @@ _kill_tree() {
   _kids=$(/usr/bin/pgrep -P "$_root" 2>/dev/null) || _kids=""
   for _kid in ${=_kids}; do _kill_tree "$_kid" "$_sig"; done
   kill -"$_sig" "$_root" 2>/dev/null || true
+}
+# A job zsh already reaped is left alone: its pid may now be another process's, children included.
+_kill_job() {
+  [ -n "$1" ] || return 0
+  if [[ "${(j: :)jobstates}" == *:"$1"=running* || "${(j: :)jobstates}" == *:"$1"=suspended* ]]; then _kill_tree "$@"; fi
+  return 0
 }
 # The pipeline outlives a watcher killed by SIGPIPE; the tmpdir (pid file, parser path) must outlive it.
 _reap_pipeline() {
@@ -6034,7 +7607,7 @@ _stop() {
   [ -z "${_STOP_RC:-}" ] || return 0
   _STOP_RC=$2
   _shutdown "$1"
-  exit "$_STOP_RC"
+  _exit_now "$_STOP_RC"
 }
 _signal_eslogger() {
   local _kid _kids
@@ -6067,8 +7640,8 @@ _shutdown() {
       /bin/sleep 0.1 || true; _waited=$((_waited + 1))
     done
   fi
-  _kill_tree "${_TIMER_PID:-}"
-  _kill_tree "${WATCH_PID:-}"
+  _kill_job "${_TIMER_PID:-}"
+  _kill_job "${WATCH_PID:-}"
   _reap_pipeline
   # A child that ignores TERM would hold `wait` forever: one second of grace, then KILL, on our own recorded pids and parser path only.
   _waited=0
@@ -6076,13 +7649,15 @@ _shutdown() {
     /bin/sleep 0.1 || true; _waited=$((_waited + 1))
   done
   if _pipeline_alive; then
-    _kill_tree "${WATCH_PID:-}" KILL
+    _kill_job "${WATCH_PID:-}" KILL
     _reap_pipeline KILL
   fi
   wait ${WATCH_PID:-} 2>/dev/null || true
   # A finished render removes the accumulator; one still there is a report cut short.
   if [ "$REPORT" = "true" ] && [ -s "${CULPRIT_REPORT_FILE:-}" ]; then
-    printf '# culprit: the report was cut short; its records stay in %s and the next --report run prints them\n' "$(_inert "$CULPRIT_REPORT_FILE")" >&${_ERR_FD:-2}
+    local _cut="# culprit: the report was cut short; its records stay in $(_inert "$CULPRIT_REPORT_FILE") and the next --report run prints them"
+    log_line "Cmd: $_cut" >/dev/null
+    printf '%s\n' "$_cut" >&${_ERR_FD:-2}
   fi
   /bin/rm -f "${_PIDFILE:-}" 2>/dev/null || true
   /bin/rm -rf "$CULPRIT_TMPDIR" 2>/dev/null || true
@@ -6144,15 +7719,23 @@ _wrc=0; wait "$WATCH_PID" 2>/dev/null || _wrc=$?
 _reap_pipeline
 # 141: the watcher died of SIGPIPE, stdout's reader is gone (`| head`), not eslogger.
 [ "$_wrc" = 141 ] && { _stdout_gone; _stop 20 141; }
+# The watcher's pipeline statuses: eslogger, parser, reader.
+_ps_es=0 _ps_py=0 _ps_rd=0
+[ -s "$CULPRIT_TMPDIR/pipestatus" ] && read -r _ps_es _ps_py _ps_rd < "$CULPRIT_TMPDIR/pipestatus" 2>/dev/null || true
+_died="eslogger exited"
+if [[ "$_ps_py" == <1-> ]]; then _died="the parser exited with status $_ps_py"; fi
 # Reaching here means the WATCHER ended, not the limit: the --duration handler exits from its own trap.
 if [ -n "${DURATION:-}" ] && [ ! -f "$CULPRIT_TMPDIR/duration_fired" ]; then
   _ran=$(( $(/bin/date +%s) - ${_T0:-0} ))
   log_line "Cmd: # culprit: WARNING: the capture ended by itself after ${_ran}s of the ${DURATION}s asked for — eslogger stopped; this report covers only that much"
 fi
+# Into the log too (not stdout, which the stderr line already reaches): under --detach or an MDM, stderr is read by nobody.
 if [ -f "$CULPRIT_TMPDIR/eslogger.stderr" ] && [ ! -f "$CULPRIT_TMPDIR/live" ]; then
+  log_line "Cmd: # culprit: eslogger produced no events and reported an error" >/dev/null
   printf '# culprit: eslogger produced no events and reported an error — see %s\n' "$(_inert "$LOGFILE")" >&2
   exit 1
 fi
 # A requested stop exits from its trap; reaching here, the capture died alone.
-printf '# culprit: the capture stopped by itself (eslogger exited) — see %s\n' "$(_inert "$LOGFILE")" >&2
+log_line "Cmd: # culprit: the capture stopped by itself (${_died})" >/dev/null
+printf '# culprit: the capture stopped by itself (%s) — see %s\n' "$_died" "$(_inert "$LOGFILE")" >&2
 exit 2

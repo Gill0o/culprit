@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.0.6 — 2026-12-03
+
+### Change
+- **`--pkg-draft <file>` (experimental, with `--report`) writes a script that builds a `.pkg`** from what an installer wrote: one `ditto` per root, owners and modes kept, its commands as postinstall.
+- **`--writes` (off by default) lists the files the watched app wrote**, as information, never a command: one line per path, its own data and a new directory once each, temp and cache files left out.
+- **`--writes`: a publisher's folder counts as the app's own data** (`Application Support/Acme Soft` for `com.acmesoft.*`), and a bundle rewritten in place is one line.
+- **An installer's `chmod` per extracted file is one line per new directory**; a world-writable mode keeps a line of its own, a setuid mode shows in full.
+- **Long lists are capped at 25 lines**: files moved aside to a temp folder (live, then one line; the report counts them per folder) and the report's `⚠` lists (then `… and N more, marked below`).
+
+### Security
+- **`--pkg-draft`: a destructive or network command is never active in the postinstall**, even when it also sets up persistence.
+- **`--pkg-draft`: per-user files are copied as the user**, not as root; a source reached through a link is refused, a path with `..` left out.
+- **`--pkg-draft`: the draft and its postinstall run zsh with `-f`**, so a root `.zshenv` is not read.
+- **`--pkg-draft`: a captured command on a home path is commented** in the root postinstall (`/Users/<name>/…`, `~`, `$userDir`): a link the user planted made it a root write.
+- **`--pkg-draft`: a command word built at run time stays commented** (`$a`, `$(…)`, `${IFS}`, `eval`), so do `sysadminctl -deleteUser`, `cp`, `ln` or `mv` on `/dev/…`, and `tee` without `-a`.
+- **`--pkg-draft`: a relative command runs from its captured folder** (kept raw) when the pkg ships it; else, with no folder captured, or one any user can create, it is commented.
+- **`--pkg-draft`: a home's data folder ships only the files the installer wrote**, not the user's earlier files in it.
+- **`--pkg-draft`: the pkg no longer ships the capture Mac's download quarantine**: `ditto --noqtn` keeps it on a plain copy, so the draft strips it from the stage.
+- **`--pkg-draft`: a command on a path any user can write is commented** in the root postinstall (`/tmp`, `/var/tmp`, `/var/folders`, `/Users/Shared`, any world-writable folder), even if shipped.
+- **`--pkg-draft`: `/users/…`, `//Users/…` and `/System/Volumes/Data/Users/…` count as home paths**; `find -exec sh -c '$0'` and `xargs sh` count as built at run time.
+- **The log file is created and rotated without following a link**; a `--log` folder reached through a link is refused.
+- **python3 runs with `-S`**: a `.pth` file in a user-writable `site-packages` no longer runs as root.
+- **The pidfile is claimed without following a link**: one planted to a FIFO, a device or a folder in `/tmp` or `/Users/Shared` no longer hangs the start or gets written as root.
+- **In-place edits are no longer hidden as noise**: `sed -i.bak`, `-Ei`, `--in-place=`, `sort -o` and `uniq IN OUT` print; `sed -i` is marked destructive.
+
+### Fix
+- **`--help` no longer says `--destructive-only` covers any actor**: it filters the chosen target, or `--all`. The eslogger-missing message says macOS 13 or later.
+- **`defaults write` on a `/Library` domain is marked `⚠ system scope`.**
+- **No duplicate `chmod` after a `cp`**: the mode `cp` sets on its own copy is part of the copy; a setuid mode still shows.
+- **A temp file from another folder moved onto a system file is shown** (`/tmp/x.tmp` → `/etc/hosts`); it was hidden as a save.
+- **A permission change inside a temp folder is hidden** (`-v` shows it); a setuid, setgid or sticky mode still shows.
+- **Events Culprit could not use are counted in a notice**: a cut JSON line, an exec without arguments, a parser error, a failed write of the report records.
+- **"The capture stopped by itself" also goes to the log**, and names the parser when it is the one that died.
+- **Stopping**: Ctrl+C while the output is stalled (a paused pager, a full pipe) ends the run instead of hanging; a stop mid-flush keeps the deletions; an early signal removes the temp folder.
+- **Report recovery**: a stop during it, or a reader that leaves, keeps the records (an empty report was printed), and a malformed record loses only itself.
+- **Two captures started together on one log: one runs, the other is refused as already writing**; both could go live, or one fail on the log.
+- **A relative path in a file event is left out and counted in a notice**; under `--writes` it hung the run.
+- **No false `run from` note on `dscl .` or a launchctl domain** (`gui/501`): they are not relative paths.
+- **The "listed individually" note counts only the lines printed one by one for that folder**, says `1 syscall deletion` in the singular, and is left out when there is none.
+- **A wipe stays one line when an unrelated process starts mid-run** (mdworker, xpcproxy): only a printed command or 1 s idle ends a run of deletions.
+- **File events the system dropped are reported**: a gap in eslogger's `seq_num` prints `⚠ eslogger dropped N … events` once, after the deletions before it; the report footer gives totals per type.
+- **A wipe of more than 20,000 files folds again** into one `rm -rf dir/*`: a folder still holding files stays pending, up to 60,000 paths, so memory stays bounded.
+- **A damaged time in an interrupted report (`inf`) no longer kills every later `--report`**; such a time is dropped, an unreadable file moved aside with a notice.
+- **Every destructive command in COMMANDS IN ORDER carries its `⚠ destructive` line**, also those listed in the header summary.
+- **The header reads `review, keep only what to replay, never run it whole`**: pasted without `interactivecomments`, its `;` ran `never`.
+- **A line that fails to print while deletions are flushed no longer blocks every later event** and the final report.
+- **Faster, bounded**: printing a line no longer starts a process; a burst of commands runs up to 4 times faster, a long `--report` 1.6; deletions are flushed from 20,000 pending.
+
 ## 1.0.5 — 2026-11-18
 
 ### Change
