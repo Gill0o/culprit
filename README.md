@@ -4,18 +4,19 @@ Attributes what third-party software on macOS **runs, deletes, copies and reads*
 act as a command line you can replay. A privileged helper's `rm -rf` is still charged to its app,
 and a Homebrew script to `brew`, not to the `bash` that runs it. Built on `eslogger`.
 
-For vetting a maintenance app or an installer before it reaches a fleet, establishing what an app
-removed, documenting third-party behaviour for an audit. Evidence to replay, not a verdict: no
-detection, no baseline, no alerting.
+Use cases: vetting an installer before fleet deployment, turning what a maintenance tool
+does into a script for the fleet, establishing what an app removed, documenting third-party
+behaviour for an audit. Output is replayable evidence, not a verdict: no detection, baseline or
+alerting.
 
-It observes only: it never runs, blocks or modifies what it watches. It writes its own log file,
-plus a copy of every emitted line to the unified log ([Security](#security)).
+It observes only: it never runs, blocks or modifies what it watches. It writes its own log and
+report, plus a copy of every emitted line to the unified log ([Security](#security)).
 
 **Requires** root, macOS 15+, `python3`, and Full Disk Access for the terminal (or `jamf`).
 
 ## Install
 
-Verify the release asset against its `.sha256`, then `chmod +x`:
+Verify the release asset against its `.sha256`:
 
 ```bash
 shasum -a 256 -c culprit-vX.Y.Z.sh.sha256
@@ -31,79 +32,99 @@ sudo ./culprit.sh brew                              # a CLI tool by name
 sudo ./culprit.sh --destructive-only                # destructive and persistence acts, every third-party app and tool
 ```
 
-`[app]` takes a bundle **path**, a bundle **ID** (path-independent, prefer it on a fleet), an **app
-name** found in `/Applications` (`Zoom`), or a **CLI tool** by name or path (`brew`).
-Omitted, the scope is every third-party app and tool (`--all`); Apple's own commands are left out.
+`[app]`: bundle path, bundle ID, app name (resolved in `/Applications`), or CLI tool name or path.
+Without it: `--all`, every third-party actor, Apple binaries excluded.
 
 ## What the output looks like
 
-A real `--report` run on OnyX (macOS 27, user renamed `alice`, lists cut at `…`):
+A real `--report --writes` run on the FortiClient VPN installer (`.mpkg`, macOS 27, user renamed
+`alice`, lists cut at `…`):
 
 ```text
-# ===== Culprit report — 64 distinct commands =====
-# ⚠ destructive (3):
-#   rm -rf /Users/alice/Library/Caches/com.titanium.OnyX/fsCachedData
+# ===== Culprit report — 136 distinct commands =====
+# Marked (80 of 136):
+# ⚠ destructive (52):
 #   …
-#   rm -f /Users/alice/Library/Logs/OnyX.log
+#   /bin/launchctl bootout system/com.fortinet.fortitray
+#   …
+#   rm -rf /Applications/FortiClient.app
+#   …
+# ⚠ persistence (28):
+#   …
+#   launchctl load -w com.fortinet.forticlient.vpn.plist
+#   …
+#   chflags simmutable /Applications/FortiClient.app
+#   …
+#   /bin/launchctl load /Library/LaunchDaemons//
+#   …
+# What survives a reboot (18):
+#   …
+#   system extension: /Library/SystemExtensions/2AB3D9AA-F576-4F2E-A1C2-B18890A3B86A/com.fortinet.forticlient.macos.vpn.nwextension.systemextension — via sysextd
+#   …
+#   Login item (daemon): /Library/LaunchDaemons/com.fortinet.forticlient.vpn.plist — via smd
+#   …
+# Files written (9):
+#   …
+#   new directory /Applications/FortiClient.app/ — 437 files — app: com.fortinet.forticlient
+#   …
+#   new directory /Library/Application Support/Fortinet/ — 14 files — app: Fortinet
+#   …
+# Owners set (2):
+#   /Applications/FortiClient.app/… — 737 owner changes (501:20) — app: com.fortinet.forticlient
+#   …
 
 # ===== COMMANDS IN ORDER: review, keep only what to replay, never run it whole =====
 …
-sysctl -n hw.model
+/bin/sh /tmp/PKInstallSandbox.tVB2N8/Scripts/com.fortinet.forticlient.postinstall.zumBwB/postinstall /Volumes/FortiClient/Install.mpkg '/Library/Application Support/Fortinet/FortiClient/conf' / /
 …
-csrutil status
-# run from /
-sh -c $'dscl . -read /Users/alice GeneratedUID | awk \'{print $2}\''
+# ⚠ destructive, cwd /Applications
+rm -Rf FortiClient.app
+# argv[0] tar, executable /usr/bin/bsdtar
+/usr/bin/bsdtar zxf FortiClient.tgz
 …
-# via diskutil
-ls -la /Library/Filesystems
-…
-defaults read com.titanium.OnyX UpdateLocation
-…
-sleep 4.3
+# cwd /Library/LaunchDaemons
+chown root:wheel com.fortinet.forticlient.vpn.plist
 # ⚠ destructive
-rm -rf /Users/alice/Library/Caches/com.titanium.OnyX/fsCachedData
-ls -la /Users/alice/Library/Caches/com.titanium.OnyX/fsCachedData
-sleep 1.9
-diskutil apfs listSnapshots /System/Volumes/Data
+launchctl unload -w com.fortinet.forticlient.vpn.plist
+launchctl load -w com.fortinet.forticlient.vpn.plist
 …
-sh -c 'fdesetup status || true'
+chflags simmutable /Applications/FortiClient.app
 …
-mdutil -s /
+/bin/launchctl load /Library/LaunchDaemons//
+/bin/launchctl start ''
 …
-# ⚠ destructive
-rm -f /Users/alice/Library/Logs/OnyX.log
 # ===== end of commands =====
 ```
 
-Syscall-level deletions are written as the `rm` that reproduces them; a `# via` line names the
-process that did the work; a `sleep` is a pause where nothing ran, kept so a replay is not too fast.
-Missing: the screenshot name OnyX changed, set through the preferences API
-([Blind spots](#blind-spots)).
+Lines are printed exactly as run: `launchctl load /Library/LaunchDaemons//` and `launchctl start ''`
+are the installer's own calls, empty names included. `cwd` names the folder a relative path
+resolves against; `# via` names the process that did the work.
+Missing: the `.pkg` payload itself, placed by Apple's installer ([Blind spots](#blind-spots)).
 
 ## Options
 
-The ones that matter most; `./culprit.sh --help` lists all of them.
+Main options; `--help` lists all.
 
 | Option | Does |
 |---|---|
-| `--apps <list>` | several targets, comma-separated, each written like `[app]` |
-| `--exclude <list>` | more actors to drop under `--all` (name substrings or Team IDs) |
-| `--writes` | also list the files the app wrote, as information, never a command (off by default) |
-| `--report` | capture silently, one structured report on stop; reboot-safe |
-| `--stable` | diffable report: one command per line, sorted, to compare two captures with `diff` |
+| `--apps <list>` | comma-separated targets, `[app]` syntax |
+| `--exclude <list>` | actors to drop under `--all` (name substring or Team ID) |
+| `--writes` | also list files written, as information, not as commands |
+| `--report` | capture silently, one structured report on stop, also saved in `/Library/Logs/Culprit/<app>_<date>_<time>/` (CLI only); reboot-safe |
+| `--stable` | sorted, de-duplicated report, to `diff` two captures |
 | `--mdm` | rewrite host paths into fleet-portable form (`/Users/$loggedInUser/…`) |
-| `--ndjson` | live stream as one JSON object per line, for a SIEM/inventory (CLI only) |
-| `--destructive-only` | destructive and persistence acts only, for the chosen target or `--all` |
-| `--marks-only` | report only what carries a `⚠` mark |
-| `--pkg-draft <file>` | experimental: a script that builds a `.pkg` from what an installer wrote; needs `--report` (CLI only) |
-| `--detach` | run in the background, survive the terminal |
-| `--duration <secs>` | stop by itself and render the report; needed unattended |
+| `--ndjson` | NDJSON live stream (CLI only) |
+| `--destructive-only` | destructive and persistence acts only |
+| `--marks-only` | `⚠`-marked lines only |
+| `--pkg-draft [file]` | experimental: script that builds a `.pkg` from what an installer wrote; needs `--report` (CLI only) |
+| `--detach` | run in the background, detached from the terminal |
+| `--duration <secs>` | stop after `<secs>` and render the report; required unattended |
 | `-l`, `--log <path>` | log file (default `/var/log/culprit-v<version>.log`), one capture per file |
 | `-v`, `--verbose` | timestamped, noise filter off, not paste-ready (CLI only) |
-| `--debug` | JSON shape of the first events of each kind, and what the noise filter drops (CLI only) |
+| `--debug` | raw JSON of the first event of each type, and what the noise filter drops (CLI only) |
 
-**Jamf Pro**: Jamf mode is detected automatically; parameters `$4`–`$11` are listed in the script
-header. Options marked *CLI only* have no Jamf parameter.
+**Jamf Pro**: detected automatically; parameters `$4`–`$11` are in the script header. *CLI only*
+options have no Jamf parameter.
 
 ## Scope
 
@@ -112,18 +133,15 @@ clones), links, permission changes and extended-attribute removals), each printe
 that reproduces it. Privacy (TCC) grants/revokes (macOS 15.4+), login-item adds/removes
 (Background Task Management) and, with `--writes`, files written are reported as information,
 since no command can replay them.
-`--pkg-draft` (experimental): the script runs on the capture Mac.
+`--pkg-draft` (experimental): the generated script runs on the capture Mac.
 Marks: `⚠ destructive`, `⚠ network`, `⚠ persistence`, `⚠ secret`, `⚠ system scope`.
 
 ## Blind spots
 
-A clean capture does not mean an app is inert. It means the app did nothing Culprit can see.
-
-- **In-process work**: `URLSession`, a preference set through the API (not `defaults write`),
-  editing an already-open file: invisible.
+- **In-process work**: `URLSession`, `CFPreferences`/`NSUserDefaults` writes (as opposed to
+  `defaults write`), edits to an already-open file.
 - **File writes**: listed only with `--writes`, never as a command (the content is not in the
-  event); without it, a plain `cp` or `rsync` shows only as the command that ran it. A `.pkg`
-  payload is placed by Apple's installer, not by the app.
+  event); without it, a plain `cp` or `rsync` shows only as the command that ran it.
 - **An Apple binary acting for the user**: attribution needs a third-party actor, except for a
   file landing in a persistence location.
 - **Extended attributes written** (removals are seen), **shell builtins**, and what the **noise
@@ -140,7 +158,7 @@ A clean capture does not mean an app is inert. It means the app did nothing Culp
 - **Every line also goes to the unified log** (`logger -t culprit`), system-wide and swept up by
   `sysdiagnose`. `--log` does not move that copy, and there is no flag to suppress it.
 - **Commands typed in a third-party terminal** (iTerm2, Warp, VS Code) are captured, tokens and
-  passwords included. Name a single app when that matters.
+  passwords included, under `--all`.
 - **Put the log where the target does not sweep**: a cleaner app will delete it mid-run.
 
 Report a vulnerability: [SECURITY.md](SECURITY.md).
@@ -148,7 +166,7 @@ Report a vulnerability: [SECURITY.md](SECURITY.md).
 ## Contributing
 
 Issues and pull requests are welcome. Pull requests are applied to the development tree and ship in
-the next release, credited to their author. For a security issue, see [SECURITY.md](SECURITY.md).
+the next release, credited to their author.
 
 ## License
 

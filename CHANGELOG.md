@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.0.7 — 2026-12-18
+
+### Change
+- **`--report` (CLI) also saves the report in a folder of its own**, `/Library/Logs/Culprit/<app>_<date>_<time>/`, readable without sudo; not under Jamf, nor with `--report-file`.
+- **`--pkg-draft` takes its file as an option**: without one, `pkg-draft.zsh` and the `.pkg` it builds go beside the report. `--ndjson --report` writes there too, not in `<log>.report.txt`.
+- **`--pkg-draft`: the draft opens with what the pkg cannot carry**, one `⚠` line and its remedy each: a nested pkg, system extension, download, licence, preferences, privacy change or login item.
+- **`--pkg-draft`: a nested pkg's own commands, file operations and files are left out**, counted on a `left out:` line: that pkg brings them itself.
+- **`--pkg-draft`: a command that cannot run on a target is commented**, with the reason: its program was deleted during the install, or it would undo what the payload installed.
+- **`--pkg-draft`: `su` and `sudo -u` as the capture's user run as the console user** at install time.
+- **`--pkg-draft`: the review list at the end adds package receipts, system extensions** and preferences modified since the capture started.
+- **The report's `⚠` summary opens with `Marked (X of N)`**: every command is listed under COMMANDS IN ORDER.
+- **The comment above a command puts the risk first**: `# ⚠ destructive, via shove, cwd /Applications`. The `prefix with sudo` note is gone; `run from` is now `cwd`.
+- **`⚠ destructive` is for what erases**: no longer `chown`, `chgrp` or signal 0, and a native move only when it replaces a file or goes to the Trash.
+- **`⚠ persistence` also marks `chflags simmutable`** (`schg`, `schange`), as a command or a system call.
+- **A relative operand is marked from the command's folder**, e.g. `launchctl load -w x.plist` run from `/Library/LaunchDaemons`; the line stays as run.
+- **Owner and flag changes in a directory born during the capture fold like modes** (`Owners set`, `Flags set`); a chown to root or a flags clear keeps its line.
+- **A system extension is one line**: its inner files and sysextd's own database are left out.
+- **A `.pkg` script is labelled with its package id** (`com.vendor.app`), not `postinstall`, and a relative login-item path is shown inside its app.
+- **More noise left out (`-v` shows it)**: listings by a shell glob, a tool's own walk, a framework or Apple's installer, `installd`'s unpacking, atomic saves.
+- **Temp files created during the capture, then deleted, are left out**, and so is a folder listing inside a root already reported as written (`-v` shows them).
+
+### Fix
+- **A whole folder moved onto a persistence location is `⚠ persistence`** and listed in *What survives a reboot*: on a clean Mac an installer puts `/Library/LaunchDaemons` in place at once.
+- **`chown` and `chgrp` keep the name they were run under**: they are one file, and the other name replays the other command.
+- **A command run through `sudo -u`, `su -c` or a script's shebang prints once**, with the user switch.
+- **A command with a relative operand absorbs its own file events**: `rm -f a.tgz` no longer prints a second `sudo rm -f` with the full path.
+- **An archive's extraction folds whole**, small ones included: bsdtar gives folders back their old birth date.
+- **A folder is listed once in Files written**, its labels joined (`app: A, B`).
+- **`--destructive-only` keeps destructive and persistence acts only**: a native move, copy, link or owner change that is neither no longer shows.
+- **A damaged accumulator moved aside no longer piles up**: only the latest `.unreadable` copy is kept, and the notice names it.
+
 ## 1.0.6 — 2026-12-03
 
 ### Change
